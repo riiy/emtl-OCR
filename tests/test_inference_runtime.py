@@ -118,9 +118,10 @@ class InferenceRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             model_dir = Path(temp) / "model"
             _write_zero_model(model_dir)
-            with (model_dir / "weights.bin").open("ab") as stream:
-                stream.write(b"x")
-            with self.assertRaisesRegex(ValueError, "byte count mismatch"):
+            corrupted = bytearray((model_dir / "weights.bin").read_bytes())
+            corrupted[0] ^= 0x01
+            (model_dir / "weights.bin").write_bytes(corrupted)
+            with self.assertRaisesRegex(ValueError, "Weights SHA-256 mismatch"):
                 TinyCNN.load(model_dir)
 
     def test_wrong_checkpoint_identity_is_rejected(self):
