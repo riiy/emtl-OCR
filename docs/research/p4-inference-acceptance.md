@@ -85,7 +85,7 @@ The formal Validation script opens only the 220 records whose manifest split is 
 
 The dedicated workflow completed successfully:
 
-- [P4 Inference workflow run](https://github.com/riiy/emtl-OCR/actions/runs/46391910564): both jobs PASS.
+- [P4 Inference workflow run](https://github.com/riiy/emtl-OCR/actions/runs/46392821461): both jobs PASS.
 - Runtime-only job: Python 3.12.16 with Pillow 13.0.0 only; 8/8 unit tests pass, CLI help passes, and the import-boundary check confirms no PyTorch/NumPy modules are loaded.
 - Validation job: Ubuntu 24.04 x86_64, Python 3.12.16, PyTorch 2.14.1 CPU Generic, NumPy 2.3.3, Pillow 13.0.0.
 - [Existing repository CI run](https://github.com/riiy/emtl-OCR/actions/runs/46391910601): PASS, including unit tests on Python 3.10/3.13, dataset audit, and P3 smoke jobs on Ubuntu 24.04 and Intel macOS.
@@ -106,7 +106,7 @@ Formal Validation results:
 | Correct leading-zero samples | 16 |
 | Test split accessed | No |
 
-The machine-readable summary and per-image Validation CSV are retained as [workflow artifact 15363771759](https://github.com/riiy/emtl-OCR/actions/runs/46391910564/artifacts/15363771759). Artifact ZIP SHA-256: 65dce7421418a43a080c2fad726c342df5ae669951e22b79af1fc8d65713ae67.
+The machine-readable summary and per-image Validation CSV are retained as [workflow artifact 15363702861](https://github.com/riiy/emtl-OCR/actions/runs/46392821461/artifacts/15363702861). Artifact ZIP SHA-256: 633473ef6dee5ecbe7e88b4391a748256d734190fcece1ba3e27188836d8fa82.
 
 The formal script loaded the exported tensors strictly into the unchanged P3 Model C definition, compared all 8,800 logits against the pure-Python implementation, and used only the Validation split. No Test image was opened, and no Test label or metric was used.
 
