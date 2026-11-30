@@ -1,0 +1,81 @@
+name: P4 Inference
+
+on:
+  push:
+    branches: ["feat/p4-inference-runtime", "main"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-unit-tests:
+    name: Runtime tests (Pillow only)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"
+          cache: pip
+      - name: Install runtime dependency only
+        run: python -m pip install --disable-pip-version-check "Pillow==13.0.0"
+      - name: Run pure-runtime tests
+        run: python -m unittest discover -s tests -p "test_inference_runtime.py" -v
+      - name: Check inference CLI
+        run: python -m inference --help
+      - name: Verify runtime import boundary
+        run: |
+          python - <<'PY'
+          import sys
+          import inference.runtime
+          forbidden = {"torch", "numpy"} & set(sys.modules)
+          if forbidden:
+              raise SystemExit(f"Forbidden runtime modules imported: {sorted(forbidden)}")
+          print("Runtime import boundary: PASS")
+          PY
+
+  validation-equivalence:
+    name: Validation equivalence (Ubuntu 24.04 / P3 lock)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-file: environment-p4-validation.yml
+          environment-name: emtl-ocr-p4-verify
+          cache-environment: true
+          post-cleanup: all
+      - name: Verify formal reference environment
+        shell: bash -el {0}
+        run: |
+          python - <<'PY'
+          import PIL
+          import torch
+          assert torch.__version__.split("+")[0] == "2.14.1", torch.__version__
+          assert torch.version.cuda is None, torch.version.cuda
+          assert PIL.__version__ == "13.0.0", PIL.__version__
+          assert __import__("platform").python_version() == "3.12.16"
+          print({
+              "python": __import__("platform").python_version(),
+              "torch": torch.__version__,
+              "pillow": PIL.__version__,
+              "device": "cpu",
+          })
+          PY
+      - name: Run 220-image Validation equivalence gate
+        shell: bash -el {0}
+        run: |
+          python tools/validate_inference.py \
+            --dataset datasets \
+            --model-dir models/tiny-cnn \
+            --output-dir outputs/p4-validation
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p4-validation-equivalence
+          path: outputs/p4-validation/
+          if-no-files-found: warn
+          retention-days: 30

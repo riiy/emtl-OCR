@@ -2,20 +2,20 @@
 
 **一个独立、可复现的轻量数字图像 OCR 研究项目。**
 
-emtl-OCR 记录并复现一项面向四位数字合成图像的 OCR 研究：从固定数据集、人工标注、PyTorch 训练，到纯 Python + Pillow 推理，以及与 ddddOCR 的离线对比。
+emtl-OCR 记录并复现一项面向四位数字本地图像的 OCR 研究：从固定数据集、人工标注、PyTorch 训练，到纯 Python + Pillow 推理，以及与 ddddOCR 的离线对比。
 
-> **项目状态：P2 数据准备、人工标注、冻结及公开数据整理已完成（PR #4 已合并）；P3 训练重建已完成，并按原跨平台验收门槛以 `ACCEPTED WITH EXCEPTION` 结项；P4 尚未开始。** 本次公开数据集包含 1,300 张图片和最终标签。历史成绩不是本仓库新实验结果。
+> **项目状态：P2 数据准备、人工标注、冻结及公开数据整理已完成（PR #4 已合并）；P3 训练重建已完成，并按原跨平台验收门槛以 `ACCEPTED WITH EXCEPTION` 结项；P4.1 独立推理实现与 Validation 等价性验收进行中；P4.2 Benchmark 尚未开始。** 本次公开数据集包含 1,300 张本地合成数字图像和人工标签，不涉及登录或身份验证用途。
 
 ## 研究目标
 
 - 发布 1,300 张本地生成图像及其人工标签，并明确披露字体来源和第三方权利的不确定性。
 - 重建 PyTorch 训练流程，记录配置、随机种子、日志和检查点。
-- 在有限范围内比较最多三个 CNN 架构（包含历史 tiny-CNN 基线）。
+- 在有限范围内比较最多三个 CNN 架构（包含历史 tiny-CNN Baseline）。
 - 提供独立于 emtl 的纯 Python + Pillow 推理实现。
 - 在同一组 200 张公开固定测试图片上比较 tiny-CNN、ddddOCR 1.4.11 和 1.6.1。
 - 发布可检查的逐张预测、评估脚本和研究局限。
 
-本项目是离线图像识别研究，不包含验证码抓取、登录自动化、远程认证接口调用或反机器人机制规避功能。
+本项目处理的是本地合成四位数字图像，用于离线图像识别研究；数据不来自登录或身份验证系统，不用于认证决策。项目不包含远程图像采集、登录自动化、认证接口调用或反机器人机制规避功能。
 
 ## 历史基线（不可视为新实验）
 
@@ -55,7 +55,8 @@ emtl-OCR 记录并复现一项面向四位数字合成图像的 OCR 研究：从
 | P1 | 研究方案、历史证据、许可证和工程规范 | 已合并 PR #1 |
 | P2 | 固定划分、200 张人工标注、数据冻结及公开数据整理 | 已完成（PR #4 已合并） |
 | P3 | 最多三个 CNN 模型的训练重建 | 已完成（ACCEPTED WITH EXCEPTION；18 次训练，跨平台配对 4/9 达标） |
-| P4 | 纯 Python 推理及三引擎 Benchmark | 未开始 |
+| P4.1 | 纯 Python + Pillow 推理及 Validation 等价性验收 | 进行中 |
+| P4.2 | 三引擎公开固定 Test Benchmark | 未开始，需 P4.1 合并后单独批准 |
 | P5 | 开源交付、独立 Review 和发布审查 | 未开始 |
 
 P2 操作历史见 [数据集协议](docs/research/p2-dataset-protocol.md) 和 [人工标注操作指南](docs/research/p2-operator-guide.md)。
@@ -81,15 +82,32 @@ python tools/audit_training_runs.py --root outputs/p3 --output outputs/p3/audit.
 
 P3 只使用 train/validation split，不读取 Test 指标进行模型选择。200 张图片及标签是公开固定测试集，P3 未生成 Test 预测或指标。P3 已选择并冻结 Ubuntu Model C、Seed 20261128 的 Checkpoint 身份；跨平台配对准确率仅 4/9 达到原定 1 个百分点阈值，因此整体状态为 `ACCEPTED WITH EXCEPTION`。详见 [P3 最终验收报告](docs/research/p3-final-acceptance.md) 和 [P3 实验产物 Manifest](docs/research/p3-artifact-manifest.json)。
 
+## P4.1 独立推理
 
+P4.1 使用 P3 正式冻结的 Ubuntu Model C / Seed 20261128 Checkpoint。推理运行时仅依赖 Python 标准库和 Pillow；PyTorch/NumPy 仅用于训练侧权重导出及参考验证。
+
+```bash
+python tools/export_inference_weights.py \
+  --checkpoint /path/to/p3-frozen-best.pt \
+  --output-dir models/tiny-cnn
+
+python -m inference path/to/image.jpg --model-dir models/tiny-cnn
+
+python tools/validate_inference.py \
+  --dataset datasets \
+  --model-dir models/tiny-cnn \
+  --output-dir outputs/p4-validation
+```
+
+P4.1 必须先在固定 220 张 Validation 图片上通过预处理、Logits 容差和 220/220 预测一致性验收。当前不运行 Test Benchmark。详见 [P4.1 推理协议](docs/research/p4-inference-protocol.md) 和 [P4.1 验收记录](docs/research/p4-inference-acceptance.md)。
 
 ## 许可证与数据限制
 
-源代码采用 MIT。文档、研究报告、数据集和人工标签按 CC BY 4.0 发布，但仅限于项目有权授权的权利范围。原始验证码生成程序已丢失，历史使用字体的具体名称、版本和许可证无法恢复；该不确定性已在数据集说明中披露。CC BY 4.0 声明不授予未知第三方字体或其他第三方素材的权利，也不代表已完成独立法律核验。详见 [许可证说明](docs/licensing.md) 和 [数据集说明](datasets/README.md)。
+源代码采用 MIT。文档、研究报告、数据集和人工标签按 CC BY 4.0 发布，但仅限于项目有权授权的权利范围。原始图像生成程序已丢失，历史使用字体的具体名称、版本和许可证无法恢复；该不确定性已在数据集说明中披露。CC BY 4.0 声明不授予未知第三方字体或其他第三方素材的权利，也不代表已完成独立法律核验。详见 [许可证说明](docs/licensing.md) 和 [数据集说明](datasets/README.md)。
 
 ## 独立性与研究诚信
 
-本仓库独立于 riiy/emtl，不修改或依赖 emtl 运行时代码。第一阶段不发布 PyPI 包。推理运行时目标为 Pillow + Python 标准库；PyTorch 仅用于训练。
+本仓库独立于 riiy/emtl，不修改或依赖 emtl 运行时代码。第一阶段不发布 PyPI 包。推理运行时目标为 Pillow + Python 标准库；PyTorch 仅用于训练、权重导出和参考验证。
 
 - 区分历史报告、实际恢复文件、用户提供的来源声明和新实验结果。
 - 不伪造缺失的原始训练脚本、检查点或测试图片。

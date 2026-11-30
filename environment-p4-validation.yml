@@ -1,0 +1,9 @@
+name: emtl-ocr-p4-validation
+channels:
+  - conda-forge
+channel_priority: strict
+dependencies:
+  - python=3.12.16
+  - pytorch=2.14.1=cpu_generic_py312_*
+  - numpy=2.3.3
+  - pillow=13.0.0
