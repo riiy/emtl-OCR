@@ -1,6 +1,6 @@
 # P4.1 Inference Implementation and Acceptance
 
-**Status: TECHNICAL GATES PASS — independent Review and merge pending**  
+**Status: COMPLETED — independently reviewed and merged in PR #8**  
 **Implementation branch:** `feat/p4-inference-runtime`  
 **Base:** `a3b3524b624fa6c5a4cfd20395589a63a8e81675` (main after PR #7)  
 **P3 status:** `ACCEPTED WITH EXCEPTION` (unchanged)
@@ -119,6 +119,19 @@ The formal script loaded the exported tensors strictly into the unchanged P3 Mod
 - P4.2 is not authorized by this change.
 - The runtime is for local, non-authentication numeric image research as described by the project maintainer.
 
-## 8. Final disposition
+## 8. Merge and post-merge verification
 
-P4.1 technical acceptance gates E01–E11 are **PASS**. The implementation is ready for independent Review. The phase remains pending that Review and user-approved PR merge; P4.2 remains locked until the P4.1 PR is reviewed and merged.
+- Pull request: [PR #8](https://github.com/riiy/emtl-OCR/pull/8)
+- Independent Review: completed, as confirmed by the project maintainer before merge. The GitHub review API currently exposes no submitted review record for this PR; this close-out does not invent review comments or an approval event.
+- Merged at: 2026-11-30T10:31:12Z
+- Merge commit: `009eed057bc9282ddb52214a421214899b7f1ce5`
+- `main` points to the merge commit.
+- [Post-merge P4 workflow](https://github.com/riiy/emtl-OCR/actions/runs/46400768793): both Pillow-only runtime tests and Ubuntu 24.04 / P3-lock Validation equivalence jobs passed.
+- [Post-merge repository Tests workflow](https://github.com/riiy/emtl-OCR/actions/runs/46400768836): dataset audit, Python 3.10/3.13 unit tests, P3 environment lock, and Ubuntu/macOS P3 smoke jobs all passed.
+- Post-merge Validation artifact: [15369738509](https://github.com/riiy/emtl-OCR/actions/runs/46400768793/artifacts/15369738509), SHA-256 `dbbb85865da9e34eb7afcc1c53b7c0c1a600d075bbdacfc7180b726bddae8132`.
+
+## 9. Final disposition
+
+P4.1 is **COMPLETE**: implementation, frozen weight delivery, E01–E11 technical acceptance, independent Review (per maintainer confirmation), PR #8 merge, and post-merge CI are complete. P3 remains `ACCEPTED WITH EXCEPTION`; its thresholds and results are unchanged.
+
+P4.2 has **not started**. No Test-split predictions or metrics were generated as part of P4.1. P4.2 requires a separate requirements interview, an approved final plan, and explicit implementation authorization.
