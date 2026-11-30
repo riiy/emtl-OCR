@@ -1,6 +1,6 @@
 # P4.1 Inference Implementation and Acceptance
 
-**Status: IN PROGRESS — formal Validation gate pending**  
+**Status: TECHNICAL GATES PASS — independent Review and merge pending**  
 **Implementation branch:** `feat/p4-inference-runtime`  
 **Base:** `a3b3524b624fa6c5a4cfd20395589a63a8e81675` (main after PR #7)  
 **P3 status:** `ACCEPTED WITH EXCEPTION` (unchanged)
@@ -68,26 +68,47 @@ Local checks ran on Debian GNU/Linux 13, Python 3.13.5, PyTorch 2.10.0+cpu, and 
 | Gate | Requirement | Status |
 |---|---|---|
 | E01 | Frozen Checkpoint source identity | PASS |
-| E02 | Exported weights are strict source-state export | PASS locally; CI verification pending |
-| E03 | Preprocessing exact match on all 220 Validation images | PENDING |
-| E04 | Logits `atol=1e-4`, `rtol=1e-5` on all Validation images | PENDING |
-| E05 | Exact prediction agreement on 220/220 | PENDING |
-| E06 | Validation accuracy 210/220 (95.455%) | PENDING |
+| E02 | Exported weights are strict source-state export | PASS; local source byte audit + formal PyTorch 2.14.1 strict reconstruction |
+| E03 | Preprocessing exact match on all 220 Validation images | PASS (220/220) |
+| E04 | Logits `atol=1e-4`, `rtol=1e-5` on all Validation images | PASS (8,800 logits) |
+| E05 | Exact prediction agreement on 220/220 | PASS (220/220) |
+| E06 | Validation accuracy 210/220 (95.455%) | PASS (210/220) |
 | E07 | Four-digit decode and leading-zero preservation | PASS in unit tests |
 | E08 | Runtime imports only standard library + Pillow | PASS in isolated local test |
 | E09 | Corrupt/mismatched weight metadata rejected | PASS in unit tests |
-| E10 | Existing regression tests and formal CI | PENDING |
+| E10 | Existing regression tests and formal CI | PASS (P4 workflow + existing repository CI) |
 | E11 | Test split not evaluated | PASS; no Test predictions or metrics produced |
 
 The formal Validation script opens only the 220 records whose manifest split is `validation`. It does not open Test images or use Test labels. It writes per-image Validation predictions and a machine-readable summary to `outputs/p4-validation/`.
 
 ## 6. Formal environment and CI
 
-The dedicated workflow runs:
-- Runtime unit tests in a Python 3.12 environment with Pillow 13.0.0 and no PyTorch/NumPy installation.
-- Validation equivalence on `ubuntu-24.04` using a dedicated environment that pins the P3 locked Python 3.12.16, PyTorch 2.14.1 CPU Generic, NumPy 2.3.3, and Pillow 13.0.0 versions, verifying PyTorch 2.14.1 CPU and Pillow 13.0.0 before running the 220-image gate.
+The dedicated workflow completed successfully:
 
-Actual CI results will be recorded after the workflow completes. A workflow configuration or local synthetic test is not a substitute for a passing formal Validation run.
+- [P4 Inference workflow run](https://github.com/riiy/emtl-OCR/actions/runs/46391910564): both jobs PASS.
+- Runtime-only job: Python 3.12.16 with Pillow 13.0.0 only; 8/8 unit tests pass, CLI help passes, and the import-boundary check confirms no PyTorch/NumPy modules are loaded.
+- Validation job: Ubuntu 24.04 x86_64, Python 3.12.16, PyTorch 2.14.1 CPU Generic, NumPy 2.3.3, Pillow 13.0.0.
+- [Existing repository CI run](https://github.com/riiy/emtl-OCR/actions/runs/46391910601): PASS, including unit tests on Python 3.10/3.13, dataset audit, and P3 smoke jobs on Ubuntu 24.04 and Intel macOS.
+
+Formal Validation results:
+
+| Metric | Result |
+|---|---:|
+| Validation images | 220 |
+| Exact preprocessing matches | 220/220 |
+| Logits compared | 8,800 |
+| Maximum absolute logit difference | 1.1444091796875e-05 |
+| Maximum difference / allowed tolerance | 0.0903246582 |
+| Logit tolerance | PASS (atol=1e-4, rtol=1e-5) |
+| Exact decoded prediction agreement | 220/220 |
+| Reference / pure-Python accuracy | 210/220 (95.455%) |
+| Validation labels beginning with zero | 18 |
+| Correct leading-zero samples | 16 |
+| Test split accessed | No |
+
+The machine-readable summary and per-image Validation CSV are retained as [workflow artifact 15363771759](https://github.com/riiy/emtl-OCR/actions/runs/46391910564/artifacts/15363771759). Artifact ZIP SHA-256: 65dce7421418a43a080c2fad726c342df5ae669951e22b79af1fc8d65713ae67.
+
+The formal script loaded the exported tensors strictly into the unchanged P3 Model C definition, compared all 8,800 logits against the pure-Python implementation, and used only the Validation split. No Test image was opened, and no Test label or metric was used.
 
 ## 7. Scope and limitations
 
@@ -100,4 +121,4 @@ Actual CI results will be recorded after the workflow completes. A workflow conf
 
 ## 8. Final disposition
 
-P4.1 remains **IN PROGRESS / NOT ACCEPTED** until E03–E06 and E10 pass in the formal Ubuntu 24.04 CI environment and the PR receives independent review. Do not merge this implementation PR as accepted before those gates are complete.
+P4.1 technical acceptance gates E01–E11 are **PASS**. The implementation is ready for independent Review. The phase remains pending that Review and user-approved PR merge; P4.2 remains locked until the P4.1 PR is reviewed and merged.
