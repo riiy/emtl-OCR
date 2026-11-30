@@ -1,6 +1,6 @@
 # P4.1 Inference Protocol
 
-**Status:** Technical Validation passed; independent Review and merge pending  
+**Status:** COMPLETED — independently reviewed and merged in PR #8  
 **Scope:** Frozen P3 Model C only  
 **Platform for formal equivalence gate:** Ubuntu 24.04 x86_64  
 **Test split:** Reserved; this protocol does not evaluate it
@@ -130,4 +130,4 @@ python -m unittest discover -s tests -p 'test_inference_runtime.py' -v
 
 ## 8. Phase boundary
 
-P4.1 ends only after the code, exported model, runtime-only tests, formal Validation equivalence, dependency isolation, and review evidence pass. P4.2 remains a separately authorized phase and is not run by these tools or workflows.
+P4.1 ended after the code, exported model, runtime-only tests, formal Validation equivalence, dependency isolation, independent Review, PR #8 merge, and post-merge CI all passed. Merge commit: `009eed057bc9282ddb52214a421214899b7f1ce5`. P4.2 remains a separately authorized phase; it has not started and is not run by these tools or workflows.

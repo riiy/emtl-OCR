@@ -4,7 +4,7 @@
 
 emtl-OCR 记录并复现一项面向四位数字本地图像的 OCR 研究：从固定数据集、人工标注、PyTorch 训练，到纯 Python + Pillow 推理，以及与 ddddOCR 的离线对比。
 
-> **项目状态：P2 数据准备、人工标注、冻结及公开数据整理已完成（PR #4 已合并）；P3 训练重建已完成，并按原跨平台验收门槛以 `ACCEPTED WITH EXCEPTION` 结项；P4.1 独立推理与 Validation 技术验收已通过，等待独立 Review/合并；P4.2 Benchmark 尚未开始。** 本次公开数据集包含 1,300 张本地合成数字图像和人工标签，不涉及登录或身份验证用途。
+> **项目状态：P2 数据准备、人工标注、冻结及公开数据整理已完成（PR #4 已合并）；P3 训练重建已完成，并按原跨平台验收门槛以 `ACCEPTED WITH EXCEPTION` 结项；P4.1 纯 Python + Pillow 独立推理及 Validation 等价性验收已完成并合并（PR #8）；P4.2 三引擎 Benchmark 尚未开始，等待独立需求访谈与单独批准。** 本次公开数据集包含 1,300 张本地合成数字图像和人工标签，不涉及登录或身份验证用途。
 
 ## 研究目标
 
@@ -55,7 +55,7 @@ emtl-OCR 记录并复现一项面向四位数字本地图像的 OCR 研究：从
 | P1 | 研究方案、历史证据、许可证和工程规范 | 已合并 PR #1 |
 | P2 | 固定划分、200 张人工标注、数据冻结及公开数据整理 | 已完成（PR #4 已合并） |
 | P3 | 最多三个 CNN 模型的训练重建 | 已完成（ACCEPTED WITH EXCEPTION；18 次训练，跨平台配对 4/9 达标） |
-| P4.1 | 纯 Python + Pillow 推理及 Validation 等价性验收 | 技术验收通过，待独立 Review/合并 |
+| P4.1 | 纯 Python + Pillow 推理及 Validation 等价性验收 | 已完成并合并（PR #8） |
 | P4.2 | 三引擎公开固定 Test Benchmark | 未开始，需 P4.1 合并后单独批准 |
 | P5 | 开源交付、独立 Review 和发布审查 | 未开始 |
 
@@ -99,7 +99,7 @@ python tools/validate_inference.py \
   --output-dir outputs/p4-validation
 ```
 
-P4.1 已在 Ubuntu 24.04 x86_64 完成固定 220 张 Validation 等价性验收：预处理 220/220 完全一致、8,800 个 Logits 满足容差、预测 220/220 一致，准确率保持 210/220（95.455%）。技术门槛已通过，等待独立 Review 和合并。当前不运行 Test Benchmark；P4.2 仍需单独批准。详见 [P4.1 推理协议](docs/research/p4-inference-protocol.md) 和 [P4.1 验收记录](docs/research/p4-inference-acceptance.md)。
+P4.1 已完成并合并 PR #8。Ubuntu 24.04 x86_64 固定 220 张 Validation 等价性验收结果：预处理 220/220 完全一致、8,800 个 Logits 满足容差、预测 220/220 一致，准确率保持 210/220（95.455%）。合并后 P4 专项 CI 与仓库通用 CI 均通过。当前尚未运行 Test Benchmark；P4.2 需完成独立需求访谈、形成最终方案并获得单独批准。详见 [P4.1 推理协议](docs/research/p4-inference-protocol.md) 和 [P4.1 验收记录](docs/research/p4-inference-acceptance.md)。
 
 ## 许可证与数据限制
 
