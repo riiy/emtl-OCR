@@ -1,6 +1,6 @@
 # Public emtl-OCR dataset
 
-This directory contains the public, manually labeled four-digit synthetic CAPTCHA dataset used by the `emtl-OCR` research project.
+This directory contains the public, manually labeled four-digit synthetic digit-image dataset used by the `emtl-OCR` research project. The images are local synthetic numeric images for offline image-recognition research; they are not sourced from login or authentication systems and are not used for authentication.
 
 ## Contents
 
