@@ -19,6 +19,7 @@ jobs:
         with:
           python-version: "3.12.16"
           cache: pip
+          cache-dependency-path: requirements-inference.txt
       - name: Install runtime dependency only
         run: python -m pip install --disable-pip-version-check "Pillow==13.0.0"
       - name: Run pure-runtime tests
