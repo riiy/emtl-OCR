@@ -1,6 +1,6 @@
 # P4.1 Inference Protocol
 
-**Status:** Implementation in progress  
+**Status:** Technical Validation passed; independent Review and merge pending  
 **Scope:** Frozen P3 Model C only  
 **Platform for formal equivalence gate:** Ubuntu 24.04 x86_64  
 **Test split:** Reserved; this protocol does not evaluate it
