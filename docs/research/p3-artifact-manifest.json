@@ -1,0 +1,497 @@
+{
+  "format": "emtl-ocr-p3-artifact-manifest-v1",
+  "acceptance_status": "ACCEPTED_WITH_EXCEPTION",
+  "decision": "Scheme A approved on 2026-11-30. Preserve the original cross-platform threshold failure, freeze the Ubuntu-selected median Checkpoint by identity, and close P3 with an explicit exception.",
+  "repository": {
+    "full_name": "riiy/emtl-OCR",
+    "default_branch": "main",
+    "source_commit": "c7cf96db80c0b297bc4c7f60abfbdd2f0f3fb3b3",
+    "source_commit_url": "https://github.com/riiy/emtl-OCR/commit/c7cf96db80c0b297bc4c7f60abfbdd2f0f3fb3b3",
+    "protocol_path": "docs/research/p3-training-protocol.md",
+    "protocol_git_blob_sha": "75359fafbda4cfe59763e24445b41e1e94ee8215",
+    "audit_tool_path": "tools/audit_training_runs.py",
+    "audit_tool_git_blob_sha": "49cfd4dd3176da3357c62ee207a59e00fb4fd89b",
+    "training_config_path": "configs/p3-training.json",
+    "training_config_git_blob_sha": "7d9d9cfb4fe6c9a21ceb4e3bc0df35c60c3bf324"
+  },
+  "data_and_code_identity": {
+    "dataset_manifest_sha256": "773203add69d90e99ca959e215dc56d3a5964c0c86085b0654e620cc6a9a1a2e",
+    "dataset_labels_sha256": "f0be40aee1e3e8ee781ef7db6da653562aa7a239cbb6a8e342c061b38a2953db",
+    "preprocess_sha256": "7c69275d19432bea19bada16facba51a4bd46bb9efb4d85c58644d883c09b87b",
+    "direct_augmentation_sha256_by_platform": {
+      "macos-x86_64": "1f366a0ca6f99ca9e3ad88fe1bc2b45b9e3601f2c5745ec9d4659a7abc6eddbf",
+      "ubuntu-x86_64": "257f7bca80805c5d6c48265a39b8fdf8d7c7ede2c513e99103d20f60d71bbaae"
+    },
+    "training_source_sha256": {
+      "training/data.py": "595d09f924300cdfb634ce4cf5dea79f21e6c948ac317ea4498b7606613b6837",
+      "training/models.py": "1e9cf8c0e45378e77fbe342741d75ddacfcaccb0b329b8df63129fe127dd0b8f",
+      "training/runner.py": "5f10a6843454e879e716de249c63eb972e7e20c81d840727d84882a11fb4f6f3"
+    },
+    "epoch_order_sha256": "fdae944785d9228deb4fb309a459081417d3b4a19a02b4ee8d927f4629bacd2f",
+    "sample_augmentation_trace_sha256": {
+      "rng_trace": "ca3c83e210076bbfeef5881f7a64d86626e4320aa7f4f57a29da3efa1b9fc7d4",
+      "pil_enhanced": "c79dce3eb4f11975d48dbb5b56ff83649dfce2f3d8632f0b1110cc1c9583d833",
+      "tensor_before_noise": "284b2ef5a311424718e80e2ee1829ae6de71a6b2af7ad67d144de72d4da647ac",
+      "noise": "49652492384674c11996444b3de58985d28b064109fbf4bd3fac09f331860b9d",
+      "tensor_after_noise": "18dab24229ae32c3701cc66c7b2e174cb282885d82f0e8ae29dff5962e919efb",
+      "tensor_after_translation": "2094f6d6920740d99168271d6f80945bd6b351e17bf11613c4c8f93fee8c83ba"
+    },
+    "initial_model_weight_hashes_differed_for_all_9_paired_model_seed_runs": true
+  },
+  "environment_lock": {
+    "conda_lock_sha256": "82740579cb373c1cdc5769ce201bc2a477b1c4bf761445b3d0a4aecead92a49a",
+    "python": "3.12.16",
+    "pytorch": "2.14.1",
+    "numpy": "2.3.3",
+    "pillow": "13.0.0",
+    "device": "cpu",
+    "torch_threads": 1,
+    "torch_interop_threads": 1,
+    "deterministic_algorithms": true,
+    "ubuntu_baseline": "Ubuntu x86_64; P3 protocol target Ubuntu 24.04 LTS",
+    "ubuntu_kernel": "6.8.0-101-generic",
+    "macos_baseline": "Intel macOS 12.7.6 x86_64",
+    "macos_darwin_release": "21.6.0",
+    "cpu_dispatch_policy": "cpu_generic"
+  },
+  "training_results": {
+    "expected_runs": 18,
+    "completed_runs": 18,
+    "failed_runs": 0,
+    "run_files_verified": 90,
+    "experiment_config_identical_for_all_9_paired_runs": true,
+    "checkpoint_payload_verified_runs": 18,
+    "checkpoint_selection_rule_verified_runs": 18,
+    "models": {
+      "ubuntu": {
+        "A": {
+          "parameters": 83888,
+          "mean_accuracy": 0.946969696969697,
+          "sample_std": 0.013121597027037002
+        },
+        "B": {
+          "parameters": 29812,
+          "mean_accuracy": 0.9136363636363636,
+          "sample_std": 0.02405228464604172
+        },
+        "C": {
+          "parameters": 83736,
+          "mean_accuracy": 0.9515151515151515,
+          "sample_std": 0.00946211817939152
+        }
+      },
+      "macos": {
+        "A": {
+          "parameters": 83888,
+          "mean_accuracy": 0.953030303030303,
+          "sample_std": 0.00946211817939152
+        },
+        "B": {
+          "parameters": 29812,
+          "mean_accuracy": 0.9257575757575758,
+          "sample_std": 0.006943296507508808
+        },
+        "C": {
+          "parameters": 83736,
+          "mean_accuracy": 0.946969696969697,
+          "sample_std": 0.006943296507508869
+        }
+      }
+    },
+    "selected_model_by_platform": {
+      "ubuntu": "C",
+      "macos": "C"
+    },
+    "median_checkpoint_by_platform": {
+      "ubuntu": {
+        "model": "C",
+        "seed": 20261128,
+        "accuracy": 0.9545454545454546,
+        "loss": 0.05017533979632638,
+        "best_epoch": 58,
+        "epochs_completed": 73,
+        "checkpoint_sha256": "fbf479448f20a6b862900639fd9bf90d84d9931f61ced880b56680e76b525516"
+      },
+      "macos": {
+        "model": "C",
+        "seed": 20261129,
+        "accuracy": 0.9454545454545454,
+        "loss": 0.06103839576244354,
+        "best_epoch": 61,
+        "epochs_completed": 76,
+        "checkpoint_sha256": "1eae47e7ed803b9d5fffa0663271537aadc6b994e8ddd1206534624b6a5ac3fd"
+      }
+    },
+    "runs": [
+      {
+        "platform": "ubuntu",
+        "model": "A",
+        "seed": 20261127,
+        "accuracy": 0.9318181818181818,
+        "loss": 0.05722960159182548,
+        "best_epoch": 62,
+        "epochs_completed": 77,
+        "checkpoint_sha256": "a63fdb8cfd28a4adf7d8800812239d7bb5d0e7cf5e22b5285cffbd12a6986397"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "A",
+        "seed": 20261128,
+        "accuracy": 0.9545454545454546,
+        "loss": 0.03691014329140836,
+        "best_epoch": 77,
+        "epochs_completed": 92,
+        "checkpoint_sha256": "95a730ce3213114e238198585255e5832f3cb4c6563f7695942f0e58cb96777a"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "A",
+        "seed": 20261129,
+        "accuracy": 0.9545454545454546,
+        "loss": 0.04639204212210395,
+        "best_epoch": 62,
+        "epochs_completed": 77,
+        "checkpoint_sha256": "991b23da92911d587ab85da0a47ddd88a34e2219cbad3c8b1dd00010bef765eb"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "B",
+        "seed": 20261127,
+        "accuracy": 0.9227272727272727,
+        "loss": 0.05518417250026356,
+        "best_epoch": 98,
+        "epochs_completed": 100,
+        "checkpoint_sha256": "e9f548dacf2496a16919ba85fbcfeef17f4e7b30f7cd2c4b1fef3786facda225"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "B",
+        "seed": 20261128,
+        "accuracy": 0.9318181818181818,
+        "loss": 0.06091204583644867,
+        "best_epoch": 79,
+        "epochs_completed": 94,
+        "checkpoint_sha256": "387389a28caca76ed106236a455c9f921ffe46013dcd3d3f40f12bf58921accf"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "B",
+        "seed": 20261129,
+        "accuracy": 0.8863636363636364,
+        "loss": 0.09935837306759575,
+        "best_epoch": 52,
+        "epochs_completed": 67,
+        "checkpoint_sha256": "f051f2813b98a5727d275aa40f58b6f07adc34f72c3267076f4e495b8b2f936d"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "C",
+        "seed": 20261127,
+        "accuracy": 0.9409090909090909,
+        "loss": 0.0567632638595321,
+        "best_epoch": 58,
+        "epochs_completed": 73,
+        "checkpoint_sha256": "5039ac174efb1831efe226201cad32027c11154a77168e75f34d6bb6597f12f0"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "C",
+        "seed": 20261128,
+        "accuracy": 0.9545454545454546,
+        "loss": 0.05017533979632638,
+        "best_epoch": 58,
+        "epochs_completed": 73,
+        "checkpoint_sha256": "fbf479448f20a6b862900639fd9bf90d84d9931f61ced880b56680e76b525516"
+      },
+      {
+        "platform": "ubuntu",
+        "model": "C",
+        "seed": 20261129,
+        "accuracy": 0.9590909090909091,
+        "loss": 0.048934728584506294,
+        "best_epoch": 98,
+        "epochs_completed": 100,
+        "checkpoint_sha256": "28ffb0562e2be16405c2dffc495cca07cba7feec79049b8733095f9377d343fa"
+      },
+      {
+        "platform": "macos",
+        "model": "A",
+        "seed": 20261127,
+        "accuracy": 0.9636363636363636,
+        "loss": 0.0375742397186431,
+        "best_epoch": 99,
+        "epochs_completed": 100,
+        "checkpoint_sha256": "8594ccb50785845276905efc4463bce5955d26a36a9a860c63dbb74c09c9c6b3"
+      },
+      {
+        "platform": "macos",
+        "model": "A",
+        "seed": 20261128,
+        "accuracy": 0.9454545454545454,
+        "loss": 0.033963208205320616,
+        "best_epoch": 77,
+        "epochs_completed": 92,
+        "checkpoint_sha256": "9434501d8ab6a7cccd0ca8aaef0c5c0c8a5d8b1931e860ee50187d4eaa6ef895"
+      },
+      {
+        "platform": "macos",
+        "model": "A",
+        "seed": 20261129,
+        "accuracy": 0.95,
+        "loss": 0.04747626320882277,
+        "best_epoch": 63,
+        "epochs_completed": 78,
+        "checkpoint_sha256": "855c7f9eb6939a7f52bf96a400c61d0be52709182a860be66eb317c4dd6b4d1f"
+      },
+      {
+        "platform": "macos",
+        "model": "B",
+        "seed": 20261127,
+        "accuracy": 0.9272727272727272,
+        "loss": 0.0764945001764731,
+        "best_epoch": 81,
+        "epochs_completed": 96,
+        "checkpoint_sha256": "60482779f2a5b61a9c5c87c1211a6a20c6aa2138e7f84d9cace920dccafb9706"
+      },
+      {
+        "platform": "macos",
+        "model": "B",
+        "seed": 20261128,
+        "accuracy": 0.9318181818181818,
+        "loss": 0.0609891877932982,
+        "best_epoch": 79,
+        "epochs_completed": 94,
+        "checkpoint_sha256": "f8a0558cabde4a446e538a44ee6d5d965b73dcbecc661fc949465e4f9eadea24"
+      },
+      {
+        "platform": "macos",
+        "model": "B",
+        "seed": 20261129,
+        "accuracy": 0.9181818181818182,
+        "loss": 0.08898887417533181,
+        "best_epoch": 52,
+        "epochs_completed": 67,
+        "checkpoint_sha256": "cdbd30825018bc9138166c0b20e4c817a78feb8c70dda8524ed51ade22b5e60a"
+      },
+      {
+        "platform": "macos",
+        "model": "C",
+        "seed": 20261127,
+        "accuracy": 0.9545454545454546,
+        "loss": 0.03863397308371284,
+        "best_epoch": 80,
+        "epochs_completed": 95,
+        "checkpoint_sha256": "a5cdb41c64ca81d0465708ceff8947db8e72aabc40b49c41d5d57cab8b9322ef"
+      },
+      {
+        "platform": "macos",
+        "model": "C",
+        "seed": 20261128,
+        "accuracy": 0.9409090909090909,
+        "loss": 0.05211075503717769,
+        "best_epoch": 58,
+        "epochs_completed": 65,
+        "checkpoint_sha256": "93c777e1772fb39fa258682bfa31e9a7b7f9cc8125679a14954490dca4d29a72"
+      },
+      {
+        "platform": "macos",
+        "model": "C",
+        "seed": 20261129,
+        "accuracy": 0.9454545454545454,
+        "loss": 0.06103839576244354,
+        "best_epoch": 61,
+        "epochs_completed": 76,
+        "checkpoint_sha256": "1eae47e7ed803b9d5fffa0663271537aadc6b994e8ddd1206534624b6a5ac3fd"
+      }
+    ]
+  },
+  "cross_platform_acceptance": {
+    "metric": "absolute paired validation whole-image accuracy difference",
+    "threshold_percentage_points": 1,
+    "passed_pairs": 4,
+    "total_pairs": 9,
+    "failed_pairs": 5,
+    "passed": false,
+    "comparisons": [
+      {
+        "model": "A",
+        "seed": 20261127,
+        "ubuntu_accuracy": 0.9318181818181818,
+        "macos_accuracy": 0.9636363636363636,
+        "absolute_difference": 0.03181818181818186,
+        "absolute_difference_percentage_points": 3.1818181818181857,
+        "passed": false
+      },
+      {
+        "model": "A",
+        "seed": 20261128,
+        "ubuntu_accuracy": 0.9545454545454546,
+        "macos_accuracy": 0.9454545454545454,
+        "absolute_difference": 0.00909090909090915,
+        "absolute_difference_percentage_points": 0.909090909090915,
+        "passed": true
+      },
+      {
+        "model": "A",
+        "seed": 20261129,
+        "ubuntu_accuracy": 0.9545454545454546,
+        "macos_accuracy": 0.95,
+        "absolute_difference": 0.00454545454545463,
+        "absolute_difference_percentage_points": 0.454545454545463,
+        "passed": true
+      },
+      {
+        "model": "B",
+        "seed": 20261127,
+        "ubuntu_accuracy": 0.9227272727272727,
+        "macos_accuracy": 0.9272727272727272,
+        "absolute_difference": 0.004545454545454519,
+        "absolute_difference_percentage_points": 0.4545454545454519,
+        "passed": true
+      },
+      {
+        "model": "B",
+        "seed": 20261128,
+        "ubuntu_accuracy": 0.9318181818181818,
+        "macos_accuracy": 0.9318181818181818,
+        "absolute_difference": 0,
+        "absolute_difference_percentage_points": 0,
+        "passed": true
+      },
+      {
+        "model": "B",
+        "seed": 20261129,
+        "ubuntu_accuracy": 0.8863636363636364,
+        "macos_accuracy": 0.9181818181818182,
+        "absolute_difference": 0.03181818181818186,
+        "absolute_difference_percentage_points": 3.1818181818181857,
+        "passed": false
+      },
+      {
+        "model": "C",
+        "seed": 20261127,
+        "ubuntu_accuracy": 0.9409090909090909,
+        "macos_accuracy": 0.9545454545454546,
+        "absolute_difference": 0.013636363636363669,
+        "absolute_difference_percentage_points": 1.3636363636363669,
+        "passed": false
+      },
+      {
+        "model": "C",
+        "seed": 20261128,
+        "ubuntu_accuracy": 0.9545454545454546,
+        "macos_accuracy": 0.9409090909090909,
+        "absolute_difference": 0.013636363636363669,
+        "absolute_difference_percentage_points": 1.3636363636363669,
+        "passed": false
+      },
+      {
+        "model": "C",
+        "seed": 20261129,
+        "ubuntu_accuracy": 0.9590909090909091,
+        "macos_accuracy": 0.9454545454545454,
+        "absolute_difference": 0.013636363636363669,
+        "absolute_difference_percentage_points": 1.3636363636363669,
+        "passed": false
+      }
+    ]
+  },
+  "formal_frozen_checkpoint": {
+    "platform": "ubuntu-x86_64",
+    "model": "C",
+    "seed": 20261128,
+    "path": "outputs/p3/ubuntu-x86_64/model-c/seed-20261128/best.pt",
+    "best_epoch": 58,
+    "epochs_completed": 73,
+    "validation_accuracy": 0.9545454545454546,
+    "validation_correct_images": 210,
+    "validation_images": 220,
+    "validation_loss": 0.05017533979632638,
+    "model_parameters": 83736,
+    "sha256": "fbf479448f20a6b862900639fd9bf90d84d9931f61ced880b56680e76b525516",
+    "bytes": 341205,
+    "binary_committed_to_repository": false
+  },
+  "cross_platform_replay": {
+    "reference_bundle_sha256": "d33c49ef760f56c4e7162e879f97cc3e2d010ef18cff41835632685189f8c9fa",
+    "baseline_avx2_vs_default": {
+      "mkldnn_enabled": true,
+      "logits_different": 1598,
+      "logits_total": 2560,
+      "logits_max_abs": 1.4901161193847656e-8,
+      "gradients_different": 39176,
+      "gradients_total": 83888,
+      "gradients_max_abs": 7.450580596923828e-9,
+      "updated_parameters_different": 2981,
+      "updated_parameters_total": 83888,
+      "updated_parameters_max_abs": 5.140900611877441e-7,
+      "loss_identical": true
+    },
+    "default_vs_default": {
+      "mkldnn_enabled": true,
+      "logits_different": 1598,
+      "logits_total": 2560,
+      "logits_max_abs": 1.4901161193847656e-8,
+      "gradients_different": 39080,
+      "gradients_total": 83888,
+      "gradients_max_abs": 6.05359673500061e-9,
+      "updated_parameters_different": 2932,
+      "updated_parameters_total": 83888,
+      "updated_parameters_max_abs": 5.140900611877441e-7,
+      "loss_identical": true
+    },
+    "default_without_mkldnn": {
+      "mkldnn_enabled": false,
+      "logits_different": 1479,
+      "logits_total": 2560,
+      "logits_max_abs": 1.862645149230957e-8,
+      "gradients_different": 38426,
+      "gradients_total": 83888,
+      "gradients_max_abs": 1.862645149230957e-9,
+      "updated_parameters_different": 2820,
+      "updated_parameters_total": 83888,
+      "updated_parameters_max_abs": 8.521601557731628e-7,
+      "loss_identical": true
+    },
+    "interpretation": "Small CPU floating-point differences remain with identical inputs and initial weights. DEFAULT dispatch and disabling MKLDNN do not eliminate them. This does not isolate one exclusive root cause for the full-training accuracy gaps."
+  },
+  "archives": {
+    "ubuntu_training_results": {
+      "filename": "p3-ubuntu-results.tar.gz",
+      "bytes": 2278858,
+      "file_count": 45,
+      "sha256": "258709e118f4f0932c6195af773fa99baa0832e198cfaae2b42c127ac2fddda7"
+    },
+    "macos_training_results": {
+      "filename": "p3-macos-results.tar.gz",
+      "bytes": 2278858,
+      "file_count": 45,
+      "sha256": "53ade391962900d34fb26f9a430169eec6f2eb545f6937064cae1f3c5b773ba1"
+    },
+    "baseline_cross_platform_replay": {
+      "filename": "p3-replay.tar.gz",
+      "bytes": 6019693,
+      "file_count": 9,
+      "sha256": "3e9254757a80f286eee30b8edb5b61ea5b0490ef8909a64c6e37e1cdb1261243"
+    },
+    "no_mkldnn_cross_platform_replay": {
+      "filename": "p3-replay-no-mkldnn.tar.gz",
+      "bytes": 4305839,
+      "file_count": 6,
+      "sha256": "aab8b8e6e62f678a88d1654073b10e5e2d944250bedefd651371680d1e5cb3f2"
+    },
+    "conda_lockfile": {
+      "filename": "conda-lock.yml",
+      "bytes": 121693,
+      "sha256": "82740579cb373c1cdc5769ce201bc2a477b1c4bf761445b3d0a4aecead92a49a"
+    }
+  },
+  "test_split_evaluated": false,
+  "known_limitations": [
+    "The original cross-platform paired-accuracy requirement is not met: 4/9 pairs pass and 5/9 fail.",
+    "The direct augmentation aggregate hashes differ by platform; this discrepancy remains unresolved.",
+    "Same-seed initial model-weight hashes differ across platform builds.",
+    "Controlled replay confirms small floating-point differences but does not establish one exclusive cause for the full-training accuracy gaps.",
+    "Training archives and Checkpoint binaries remain outside Git; their identities are recorded here."
+  ]
+}
