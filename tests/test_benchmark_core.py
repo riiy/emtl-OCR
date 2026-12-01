@@ -8,12 +8,18 @@ import unittest
 from pathlib import Path
 
 from benchmark.plan import ENGINES, build_plan, write_plan, load_pilot_ids, load_test_ids
-from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, wilson_interval, bootstrap_latency
+from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, wilson_interval, bootstrap_latency, edit_distance, accuracy_details
 from benchmark.engines import make_single_thread_session_factory
 from benchmark.runner import WorkerLineReader, _send_batch
 from benchmark.worker import normalize_prediction
 from benchmark.environment import summarize_window, assert_no_throttle, EnvironmentGuard
 from benchmark.cpu_control import snapshot_cpu, apply_cpu, check_cpu, restore_cpu
+from benchmark.final_preflight import checked_wheels, hashed_requirements, normalized_freeze, verify_ready_model
+from benchmark.evidence import check_frozen_run
+from benchmark.isolation import sudo_identity
+import csv
+import hashlib
+import json
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +64,25 @@ class BenchmarkPlanTests(unittest.TestCase):
 
 
 class BenchmarkStatisticsTests(unittest.TestCase):
+    def test_centered_bootstrap_finite_resolution(self):
+        left = {"a": [100]*5, "b": [100]*5}
+        right = {"a": [50]*5, "b": [50]*5}
+        result = bootstrap_latency(left,right,iterations=99,image_count=2)
+        self.assertEqual(result["difference_left_minus_right"]["mean_ns"]["two_sided_bootstrap_p"], .01)
+        equal = bootstrap_latency(left,left,iterations=99,image_count=2)
+        self.assertEqual(equal["difference_left_minus_right"]["mean_ns"]["two_sided_bootstrap_p"], 1)
+
+    def test_character_and_leading_zero_metrics(self):
+        labels = {"a": "0123", "b": "1234", "c": "5555"}
+        rows = {"a": {"prediction":"0123", "raw_prediction":" 0123 ", "error":""},
+                "b": {"prediction":"", "raw_prediction":"123", "error":"invalid_prediction_format"},
+                "c": {"prediction":"", "raw_prediction":"5555", "error":"invalid_prediction_type"}}
+        result = accuracy_details(rows, labels)
+        self.assertEqual(edit_distance("1234", "123"), 1)
+        self.assertEqual(result["character_edit_distance"], 5)
+        self.assertEqual(result["leading_zero_accuracy"], 1)
+        self.assertEqual(result["error_categories"], {"correct":1,"length_mismatch":1,"invalid_type":1})
+
     def test_wilson_interval(self):
         low, high = wilson_interval(180, 200)
         self.assertLess(low, 0.9)
@@ -89,6 +114,10 @@ class BenchmarkAdapterTests(unittest.TestCase):
             inter_op_num_threads = 0
 
         class Session:
+            def __init__(self, options):
+                self.options = options
+            def get_session_options(self):
+                return self.options
             def get_providers(self):
                 return ["CPUExecutionProvider"]
 
@@ -97,18 +126,21 @@ class BenchmarkAdapterTests(unittest.TestCase):
 
             @staticmethod
             def InferenceSession(*args, **kwargs):
-                return Session()
+                return Session(args[1] if len(args)>1 else kwargs["sess_options"])
 
         records = []
         original, configured = make_single_thread_session_factory(FakeOrt, records)
-        session = configured("model.onnx", providers=["CPUExecutionProvider"])
+        session = configured(b"synthetic model bytes", providers=["CPUExecutionProvider"])
         self.assertIsNotNone(session)
         self.assertEqual(records[0]["intra_op_num_threads"], 1)
         self.assertEqual(records[0]["inter_op_num_threads"], 1)
         self.assertEqual(records[0]["providers"], ["CPUExecutionProvider"])
         self.assertIs(FakeOrt.InferenceSession, original)
         with self.assertRaisesRegex(RuntimeError, "own SessionOptions"):
-            configured("model.onnx", sess_options=Options())
+            configured(b"synthetic model bytes", sess_options=Options())
+        self.assertEqual(records[0]["model"]["bytes"], len(b"synthetic model bytes"))
+        configured(b"synthetic model bytes", None, providers=["CPUExecutionProvider"])
+        self.assertEqual(len(records), 2)
 
 
 
@@ -256,6 +288,69 @@ class CPUConfigurationTests(unittest.TestCase):
                 (Path(policy) / "scaling_max_freq").write_text("2500000")
             self.assertEqual(restore_cpu(original), [])
             self.assertEqual(snapshot_cpu(root), original)
+
+class FinalPreflightTests(unittest.TestCase):
+    def test_exact_wheel_lock_rejects_changed_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wheel = root / "demo-1.0-py3-none-any.whl"
+            wheel.write_bytes(b"wheel")
+            lock = {"wheel_manifest_complete": True, "pip_freeze_all": ["Demo==1.0"],
+                    "wheel_sha256": {wheel.name: {"bytes":5, "sha256":hashlib.sha256(b"wheel").hexdigest()}}}
+            self.assertEqual(checked_wheels(lock, root), [wheel])
+            self.assertIn("demo==1.0 --hash=sha256:", hashed_requirements(lock))
+            self.assertEqual(normalized_freeze(["DEMO==1.0"]), {"demo":"1.0"})
+            wheel.write_bytes(b"other")
+            with self.assertRaisesRegex(RuntimeError, "Wheel bytes"):
+                checked_wheels(lock, root)
+            with self.assertRaises(ValueError):
+                normalized_freeze(["Demo @ https://example.test"])
+
+    def test_worker_identity_requires_nonroot(self):
+        with patch.dict(os.environ, {"SUDO_UID":"1000", "SUDO_GID":"1000"}):
+            self.assertEqual(sudo_identity()["user"], 1000)
+        with patch.dict(os.environ, {"SUDO_UID":"0", "SUDO_GID":"0"}):
+            with self.assertRaises(RuntimeError):
+                sudo_identity()
+
+    def test_frozen_plan_and_row_coverage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dataset = root / "dataset"
+            dataset.mkdir()
+            (dataset/"manifest.json").write_text((ROOT/"datasets/manifest.json").read_text())
+            plan = build_plan(dataset, seed=5, validation_pilot=True)
+            plan_sha = write_plan(root/"execution-plan.json",plan)
+            metadata = {"seed":5, "execution_plan_sha256":plan_sha,
+                        "dataset":{"manifest_sha256":hashlib.sha256((dataset/"manifest.json").read_bytes()).hexdigest()}}
+            for name,value in (("run-metadata.json",metadata),("environment.json",{}),("memory.json",{}),("failures.json",{"failures":[]})):
+                (root/name).write_text(json.dumps(value))
+            hot = [{"engine":e,"round":str(r["round"]),"image_id":i,"prediction":"0123","raw_prediction":"0123","error":""}
+                   for r in plan["hot_rounds"] for e in r["engine_order"] for i in r["image_order"]]
+            first = [{k:v for k,v in row.items() if k!="round"} for row in hot if row["round"]=="1"]
+            lat = [{**{k:row[k] for k in ("engine","round","image_id","error")},"latency_ns":"10"} for row in hot]
+            cold = [{"engine":e,"block":str(b["block"]),"order_index":str(j),"image_id":b["image_id"],"cold_start_ns":"100","first_inference_ns":"10"}
+                    for b in plan["cold_start_blocks"] for j,e in enumerate(b["engine_order"],1)]
+            def write(name, rows):
+                with (root/name).open("w",newline="") as stream:
+                    writer = csv.DictWriter(stream,fieldnames=list(rows[0]))
+                    writer.writeheader()
+                    writer.writerows(rows)
+            def freeze():
+                files = {p.name:{"bytes":p.stat().st_size,"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}
+                         for p in root.iterdir() if p.is_file() and p.name!="sha256-manifest.json"}
+                (root/"sha256-manifest.json").write_text(json.dumps({"files":files}))
+            write("predictions-all-rounds.csv",hot)
+            write("predictions.csv",first)
+            write("latency.csv",lat)
+            write("cold-start.csv",cold)
+            freeze()
+            self.assertEqual(check_frozen_run(root,dataset,metadata,validation_pilot=True)["hot_rows"],300)
+            lat[1]=lat[0].copy()
+            write("latency.csv",lat)
+            freeze()
+            with self.assertRaisesRegex(ValueError,"duplicate or missing"):
+                check_frozen_run(root,dataset,metadata,validation_pilot=True)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ from typing import Any
 
 from benchmark.plan import ENGINES, build_plan, load_test_ids, load_pilot_ids, write_plan
 from benchmark.cpu_control import snapshot_cpu, apply_cpu, check_cpu, restore_cpu
+from benchmark.final_preflight import verify_receipt, verify_ready_model, git_revision
+from benchmark.isolation import check_isolation, sudo_identity
 from benchmark.environment import CPU2_LIMIT, TEMPERATURE_LIMIT, assert_no_throttle, throttle_counters, wait_for_stability, package_temperature, EnvironmentGuard
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,7 +177,7 @@ def _check_dataset(dataset: Path, *, validation_pilot=False) -> tuple[list[str],
                  "test_membership_sha256": manifest.get("test_membership_sha256")}
 
 
-def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path) -> tuple[subprocess.Popen, dict, int]:
+def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path, *, formal=False) -> tuple[subprocess.Popen, dict, int]:
     python = env_root / engine / "bin" / "python"
     if not python.is_file():
         raise RuntimeError(f"Missing environment interpreter: {python}; run tools/bootstrap_benchmark_envs.py first")
@@ -183,11 +185,17 @@ def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path) 
     env["PYTHONPATH"] = str(ROOT)
     env["PYTHONUNBUFFERED"] = "1"
     log = log_path.open("ab")
+    identity = sudo_identity() if formal else {}
+    command = ["taskset", "-c", "0", str(python), "-m", "benchmark.worker", "--engine", engine, "--model-dir", str(model_dir), "--cpu", "0"]
     process_started_ns = time.perf_counter_ns()
-    process = subprocess.Popen(
-        [str(python), "-m", "benchmark.worker", "--engine", engine, "--model-dir", str(model_dir), "--cpu", "0"],
-        cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=False,
-    )
+    try:
+        process = subprocess.Popen(
+            command, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=False,
+            **identity,
+        )
+    except BaseException:
+        log.close()
+        raise
     process._benchmark_log = log
     process._benchmark_reader = WorkerLineReader(process.stdout)
     try:
@@ -373,6 +381,15 @@ def run_benchmark(args: argparse.Namespace) -> int:
         raise RuntimeError("The approved CPU 0-3 topology is unavailable")
     original_affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
     dataset = args.dataset.resolve()
+    receipt = None
+    isolation = None
+    if not args.validation_pilot:
+        if not args.final_preflight:
+            raise RuntimeError("Formal Test requires a PASS Final Preflight receipt and isolated runner")
+        isolation = check_isolation(dataset)
+        sudo_identity()
+        receipt = verify_receipt(args.final_preflight, args.env_root, dataset, args.model_dir)
+    revision = git_revision(labels_masked=not args.validation_pilot)
     ids, dataset_info = _check_dataset(dataset, validation_pilot=args.validation_pilot)
     plan = build_plan(dataset, args.seed, validation_pilot=args.validation_pilot)
     image_count = len(ids)
@@ -386,6 +403,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
     for engine in ENGINES:
         shutil.copy2(args.env_root.resolve().parent / "environment-locks" / f"{engine}.json",
                      lock_destination / f"{engine}.json")
+    if receipt is not None:
+        shutil.copyfile(args.final_preflight, run_dir / "final-preflight.json")
     plan_sha = write_plan(run_dir / "execution-plan.json", plan)
     _write_json(run_dir / "run-metadata.json", {
         "status": "RUNNING", "run_kind": "validation_pilot" if args.validation_pilot else "formal_test",
@@ -397,6 +416,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                         "wheel_manifest_complete": environment_locks[engine]["wheel_manifest_complete"]}
                               for engine in ENGINES},
         "labels_accessed_by_prediction_runner": False,
+        "git_revision": revision, "isolation": isolation,
+        "labels_git_blob": subprocess.check_output(["git", "-c", f"safe.directory={ROOT}", "rev-parse", "HEAD:datasets/labels.csv"], cwd=ROOT, text=True).strip() if receipt else None,
+        "final_preflight_sha256": sha256_file(run_dir / "final-preflight.json") if receipt else None,
         "cpu_profile": "performance-no-turbo",
     })
 
@@ -469,8 +491,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 process = None
                 record_event("cold_worker_start", engine=engine, block=block["block"], order_index=order_index, image_id=block["image_id"])
                 try:
-                    process, ready, process_started_ns = _worker_start(engine, args.env_root.resolve(), args.model_dir.resolve(), log_path)
+                    process, ready, process_started_ns = _worker_start(engine, args.env_root.resolve(), args.model_dir.resolve(), log_path, formal=receipt is not None)
                     cold_ns = ready["_ready_received_ns"] - process_started_ns
+                    if receipt is not None:
+                        verify_ready_model(engine, ready["metadata"], receipt)
                     record_event("cold_worker_ready", engine=engine, block=block["block"], pid=process.pid,
                                  cold_start_ns=cold_ns, metadata=ready["metadata"])
                     first = _send_batch(process, [image_path(block["image_id"])])[0]
@@ -502,8 +526,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
         # Keep one initialized process per engine alive across warmup and all five rounds.
         for engine in ENGINES:
             process, ready, _ = _worker_start(engine, args.env_root.resolve(), args.model_dir.resolve(),
-                                               run_dir / "logs" / f"hot-{engine}.log")
+                                               run_dir / "logs" / f"hot-{engine}.log", formal=receipt is not None)
             workers[engine] = process
+            if receipt is not None:
+                verify_ready_model(engine, ready["metadata"], receipt)
             engine_metadata[engine] = ready["metadata"]
             record_event("hot_worker_ready", engine=engine, pid=process.pid, metadata=ready["metadata"])
             memory[engine]["initialization_rss_mib"] = _rss_mib(process.pid)
@@ -527,6 +553,22 @@ def run_benchmark(args: argparse.Namespace) -> int:
                          post_warmup_rss_mib=memory[engine]["post_warmup_rss_mib"])
             if memory[engine]["post_warmup_rss_mib"] is None:
                 raise RuntimeError(f"Cannot read post-warmup RSS for {engine}")
+
+        # Verify all three persistent workers are actually idle before hot timing.
+        def worker_ticks(pid):
+            # comm may contain spaces; utime/stime are fields 14/15.
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+        idle_before = {engine: worker_ticks(p.pid) for engine,p in workers.items()}
+        idle_start = time.monotonic()
+        time.sleep(1)
+        idle_seconds = time.monotonic() - idle_start
+        idle_load = {engine: 100 * (worker_ticks(p.pid) - idle_before[engine]) / os.sysconf("SC_CLK_TCK") / idle_seconds
+                     for engine,p in workers.items()}
+        record_event("persistent_workers_idle_check", interval_seconds=idle_seconds, cpu_percent=idle_load)
+        if any(value > 2.0 for value in idle_load.values()):
+            raise RuntimeError(f"Persistent worker consumed CPU while idle: {idle_load}")
+        check_phase()
 
         # Five randomized hot rounds. Each image's five timings remain paired by image ID.
         for round_info in plan["hot_rounds"]:
@@ -738,6 +780,7 @@ def main() -> int:
     parser.add_argument("--env-root", type=Path, default=DEFAULT_ENV_ROOT)
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--final-preflight", type=Path, help="Required PASS receipt for formal Test")
     parser.add_argument("--validation-pilot", action="store_true", help="20 fixed Validation images; not formal Test evidence")
     parser.add_argument("--environment-only", action="store_true", help="Check physical host stability and restore governors; no dataset inference")
     args = parser.parse_args()

@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import io
+import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +40,26 @@ def make_single_thread_session_factory(ort, session_records: list[dict[str, Any]
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
-        kwargs["sess_options"] = options
+        if len(args) > 1:
+            args = (args[0], options, *args[2:])
+            kwargs.pop("sess_options", None)
+        else:
+            kwargs["sess_options"] = options
         session = original_factory(*args, **kwargs)
+        actual = session.get_session_options()
+        source = args[0] if args else kwargs.get("path_or_bytes")
+        if isinstance(source, (str, os.PathLike)):
+            path = Path(source).resolve(strict=True)
+            model = {"path": str(path), "bytes": path.stat().st_size}
+        elif isinstance(source, bytes):
+            model = {"path": None, "bytes": len(source), "sha256": hashlib.sha256(source).hexdigest()}
+        else:
+            raise RuntimeError("Cannot identify the loaded ONNX model")
         session_records.append({
-            "intra_op_num_threads": options.intra_op_num_threads,
-            "inter_op_num_threads": options.inter_op_num_threads,
+            "intra_op_num_threads": actual.intra_op_num_threads,
+            "inter_op_num_threads": actual.inter_op_num_threads,
             "providers": session.get_providers(),
+            "model": model,
         })
         return session
 

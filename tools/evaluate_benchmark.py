@@ -15,7 +15,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from benchmark.plan import ENGINES, load_test_ids, load_pilot_ids
-from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, percentile, wilson_interval
+from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, percentile, wilson_interval, accuracy_details, prediction_category
+from benchmark.evidence import check_frozen_run
 
 PAIRS = (("tiny-cnn", "ddddocr-1.4.11"), ("tiny-cnn", "ddddocr-1.6.1"), ("ddddocr-1.4.11", "ddddocr-1.6.1"))
 
@@ -58,6 +59,7 @@ def main() -> int:
         raise SystemExit("Run kind does not match evaluation mode")
     image_count = 20 if args.validation_pilot else 200
     cold_count = 2 if args.validation_pilot else 10
+    coverage = check_frozen_run(run_dir, args.dataset, metadata, validation_pilot=args.validation_pilot)
     checksum_file = json.loads((run_dir / "sha256-manifest.json").read_text(encoding="utf-8"))
     prediction_path = run_dir / "predictions.csv"
     expected = checksum_file["files"].get("predictions.csv", {}).get("sha256")
@@ -70,9 +72,21 @@ def main() -> int:
 
     test_ids = set(load_pilot_ids(args.dataset) if args.validation_pilot else load_test_ids(args.dataset))
     labels = {}
+    if not args.validation_pilot:
+        if not metadata.get("isolation", {}).get("labels_masked") or not metadata.get("final_preflight_sha256"):
+            raise SystemExit("Missing formal isolation or preflight evidence")
+        proof = run_dir / "final-preflight.json"
+        if sha256(proof) != metadata["final_preflight_sha256"]:
+            raise SystemExit("Final Preflight receipt changed")
+        label_bytes = (args.dataset / "labels.csv").read_bytes()
+        blob = hashlib.sha1(f"blob {len(label_bytes)}\0".encode() + label_bytes).hexdigest()
+        if blob != metadata["labels_git_blob"]:
+            raise SystemExit("Authoritative labels differ from recorded Git object")
     with (args.dataset / "labels.csv").open(newline="", encoding="utf-8") as stream:
         for row in csv.DictReader(stream):
             if row["image_id"] in test_ids:
+                if row["image_id"] in labels:
+                    raise SystemExit("Duplicate authoritative label")
                 labels[row["image_id"]] = row["label"]
     if set(labels) != test_ids or any(len(v) != 4 or not v.isascii() or not v.isdigit() for v in labels.values()):
         raise SystemExit("Authoritative labels do not exactly cover the selected dataset split")
@@ -93,11 +107,11 @@ def main() -> int:
         correct = sum(rows[i]["prediction"] == labels[i] for i in test_ids)
         low, high = wilson_interval(correct, image_count)
         accuracy[engine] = {"correct": correct, "total": image_count, "accuracy": correct / image_count,
-                            "wilson_95": [low, high], "tiny_cnn_gate": (correct >= 180) if engine == "tiny-cnn" and not args.validation_pilot else None}
+                            "wilson_95": [low, high], **accuracy_details(rows, labels), "tiny_cnn_gate": (correct >= 180) if engine == "tiny-cnn" and not args.validation_pilot else None}
         for image_id, row in rows.items():
             if row["prediction"] != labels[image_id]:
                 error_rows.append({"engine": engine, "image_id": image_id, "label": labels[image_id],
-                                   "prediction": row["prediction"], "raw_prediction": row["raw_prediction"], "error": row["error"]})
+                                   "prediction": row["prediction"], "raw_prediction": row["raw_prediction"], "error": row["error"], "category": prediction_category(row, labels[image_id])})
 
     all_predictions = {engine: {} for engine in ENGINES}
     with (run_dir / "predictions-all-rounds.csv").open(newline="", encoding="utf-8") as stream:
@@ -108,16 +122,18 @@ def main() -> int:
             if engine not in all_predictions or image_id not in test_ids or not 1 <= round_number <= 5 or key in seen:
                 raise SystemExit(f"Unexpected or duplicate repeated prediction row: {key}")
             seen.add(key)
-            all_predictions[engine].setdefault(image_id, []).append(row["prediction"])
+            all_predictions[engine].setdefault(image_id, {})[round_number] = row["prediction"]
     consistency = {}
     for engine in ENGINES:
         if set(all_predictions[engine]) != test_ids or any(len(v) != 5 for v in all_predictions[engine].values()):
             raise SystemExit(f"Expected five predictions per Test image for {engine}")
         for image_id in test_ids:
-            if all_predictions[engine][image_id][0] != predictions[engine][image_id]["prediction"]:
+            if all_predictions[engine][image_id][1] != predictions[engine][image_id]["prediction"]:
                 raise SystemExit(f"First-round prediction mismatch between frozen files: {engine}/{image_id}")
-        stable = sum(len(set(v)) == 1 for v in all_predictions[engine].values())
-        consistency[engine] = {"stable_images": stable, "total_images": image_count, "stability_rate": stable / image_count}
+        stable = sum(len(set(v.values())) == 1 for v in all_predictions[engine].values())
+        consistency[engine] = {"stable_images": stable, "total_images": image_count, "stability_rate": stable / image_count,
+                               "round_correct": [sum(all_predictions[engine][i][r] == labels[i] for i in test_ids) for r in range(1,6)],
+                               "round_accuracy": [sum(all_predictions[engine][i][r] == labels[i] for i in test_ids)/image_count for r in range(1,6)]}
 
     comparisons = []
     raw_p = []
@@ -189,7 +205,7 @@ def main() -> int:
         result = bootstrap_latency(latencies[left], latencies[right], iterations=10_000, seed=20261210 + index, image_count=image_count)
         mean_p = result["difference_left_minus_right"]["mean_ns"]["two_sided_bootstrap_p"]
         latency_raw_p.append(mean_p)
-        latency_comparisons.append({"left": left, "right": right, **result})
+        latency_comparisons.append({"left": left, "right": right, "bootstrap": result})
     latency_adjusted = holm_adjust(latency_raw_p)
     for item, value in zip(latency_comparisons, latency_adjusted):
         item["mean_latency_holm_adjusted_p"] = value
@@ -197,11 +213,11 @@ def main() -> int:
 
     (run_dir / "errors.csv").write_text("", encoding="utf-8")
     with (run_dir / "errors.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["engine", "image_id", "label", "prediction", "raw_prediction", "error"])
+        writer = csv.DictWriter(stream, fieldnames=["engine", "image_id", "label", "prediction", "raw_prediction", "error", "category"])
         writer.writeheader()
         writer.writerows(error_rows)
     result = {
-        "schema_version": 1, "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 2, "frozen_coverage": coverage, "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
         "prediction_sha256": expected, "run_kind": run_kind, "image_count": image_count,
         "test_count": 0 if args.validation_pilot else image_count, "accuracy": accuracy,
         "accuracy_pairwise_exact_mcnemar": comparisons,
@@ -212,7 +228,9 @@ def main() -> int:
         "environment": json.loads((run_dir / "environment.json").read_text(encoding="utf-8")),
         "performance_statistics": {"bootstrap_iterations": 10_000, "confidence_level": .95,
                                    "primary_metric": "mean_latency_ns", "holm_family_error_rate": .05,
-                                   "sampling_unit": "image; five repeated timings remain clustered"},
+                                   "sampling_unit": "image; five repeated timings remain clustered",
+                                   "mean_p_method": "centered two-sided bootstrap with plus-one correction",
+                                   "intervals": "unadjusted percentile intervals, conditional on fixed dataset/host/rounds"},
         "accuracy_statistics": {"interval": "95% Wilson", "paired_test": "exact McNemar", "holm_family_error_rate": .05},
         "limitations": ["Validation pilot only; no formal claims or gate." if args.validation_pilot else "Public fixed Test set; not a confidential blind test.",
                         "ddddOCR native defaults are retained except ONNX Runtime intra/inter-op threads are set to one.",
@@ -224,6 +242,12 @@ def main() -> int:
     for engine in ENGINES:
         item = accuracy[engine]
         report_lines.append(f"| {engine} | {item['correct']}/{image_count} | {item['accuracy']:.2%} | {item['wilson_95'][0]:.2%}–{item['wilson_95'][1]:.2%} |")
+    report_lines += ["", "## Character and leading-zero accuracy", "",
+                     "| Engine | Character accuracy | Leading zero correct / total | Invalid or exception |", "|---|---:|---:|---:|"]
+    for engine in ENGINES:
+        item = accuracy[engine]
+        report_lines.append(f"| {engine} | {item['character_accuracy']:.2%} | {item['leading_zero_correct']}/{item['leading_zero_total']} | {item['invalid_or_exception_count']} |")
+    report_lines += ["", "Character accuracy = max(0, 1 - total Levenshtein edits / reference characters); exceptions and non-string outputs count as empty. Leading-zero accuracy is exact image accuracy on labels starting with zero. See errors.csv for categories and statistics.json for all five round accuracies."]
     report_lines += ["", "## Cold start and first inference", "", "| Engine | Cold-start mean (ms) | First inference mean (ms) |", "|---|---:|---:|"]
     for engine in ENGINES:
         item = cold_summary[engine]
@@ -238,7 +262,7 @@ def main() -> int:
         report_lines.append(f"| {item['left']} vs {item['right']} | {item['accuracy_difference_percentage_points']:.2f} | {item['left_only_correct']} / {item['right_only_correct']} | {item['mcnemar_exact_p']:.6g} | {item['holm_adjusted_p']:.6g} |")
     report_lines += ["", "## Mean latency comparisons", "", "| Pair | Difference ms | 95% Bootstrap CI ms | Raw p | Holm p |", "|---|---:|---:|---:|---:|"]
     for item in latency_comparisons:
-        metric = item["difference_left_minus_right"]["mean_ns"]
+        metric = item["bootstrap"]["difference_left_minus_right"]["mean_ns"]
         report_lines.append(f"| {item['left']} vs {item['right']} | {metric['estimate_ns']/1e6:.3f} | {metric['ci95_ns'][0]/1e6:.3f}–{metric['ci95_ns'][1]/1e6:.3f} | {metric['two_sided_bootstrap_p']:.6g} | {item['mean_latency_holm_adjusted_p']:.6g} |")
     report_lines += ["", "## Prediction consistency", "", f"| Engine | Stable images / {image_count} | Stability |", "|---|---:|---:|"]
     for engine in ENGINES:

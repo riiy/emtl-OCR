@@ -53,6 +53,8 @@ def percentile(values: list[float], probability: float) -> float:
 
 def bootstrap_latency(left: dict[str, list[int]], right: dict[str, list[int]], *,
                       iterations: int = 10_000, seed: int = 20261202, image_count: int = 200) -> dict:
+    if iterations < 1 or image_count < 1:
+        raise ValueError("Positive iterations and image_count required")
     ids = sorted(left)
     if set(left) != set(right) or len(ids) != image_count:
         raise ValueError(f"paired bootstrap requires {image_count} shared images, found {len(ids)}")
@@ -86,9 +88,62 @@ def bootstrap_latency(left: dict[str, list[int]], right: dict[str, list[int]], *
             "ci95_ns": [low, high],
         }
         if metric == "mean_ns":
-            metric_result["two_sided_bootstrap_p"] = min(1.0, 2 * min(
-                sum(v <= 0 for v in values) / iterations,
-                sum(v >= 0 for v in values) / iterations,
-            ))
+            # Center the bootstrap differences at the observed estimate to
+            # approximate the null of zero mean difference. The +1 correction
+            # makes finite Monte Carlo resolution explicit.
+            estimate = metric_result["estimate_ns"]
+            exceed = sum(abs(v - estimate) >= abs(estimate) for v in values)
+            metric_result["two_sided_bootstrap_p"] = (exceed + 1) / (iterations + 1)
+            metric_result["p_method"] = "centered paired image-cluster bootstrap; two-sided absolute tail; plus-one correction"
         result["difference_left_minus_right"][metric] = metric_result
     return result
+
+
+def edit_distance(left: str, right: str) -> int:
+    previous = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        current = [i]
+        for j, b in enumerate(right, 1):
+            current.append(min(previous[j] + 1, current[-1] + 1, previous[j-1] + (a != b)))
+        previous = current
+    return previous[-1]
+
+
+def prediction_category(row: dict, label: str) -> str:
+    error = row.get("error") or ""
+    raw = row.get("raw_prediction", "").strip()
+    if error == "invalid_prediction_type":
+        return "invalid_type"
+    if error and error != "invalid_prediction_format":
+        return "inference_exception"
+    if not raw:
+        return "empty"
+    if not raw.isascii() or not raw.isdigit():
+        return "non_ascii_digits"
+    if len(raw) != 4:
+        return "length_mismatch"
+    return "correct" if row["prediction"] == label and not error else "wrong_digits"
+
+
+def accuracy_details(rows: dict, labels: dict) -> dict:
+    if set(rows) != set(labels) or not labels:
+        raise ValueError("Predictions and labels must cover the same nonempty set")
+    categories = {}
+    edits = 0
+    leading = [i for i, label in labels.items() if label.startswith("0")]
+    for image_id, label in labels.items():
+        row = rows[image_id]
+        category = prediction_category(row, label)
+        categories[category] = categories.get(category, 0) + 1
+        # Preserve actual string for character accuracy, including wrong
+        # lengths; exceptions and non-string outputs count as empty.
+        raw = "" if category in ("invalid_type", "inference_exception") else row["raw_prediction"].strip()
+        edits += edit_distance(label, raw)
+    total_chars = sum(map(len, labels.values()))
+    zero_correct = sum(rows[i]["prediction"] == labels[i] and not rows[i].get("error") for i in leading)
+    return {"character_accuracy": max(0.0, 1 - edits / total_chars),
+            "character_edit_distance": edits, "reference_characters": total_chars,
+            "leading_zero_total": len(leading), "leading_zero_correct": zero_correct,
+            "leading_zero_accuracy": zero_correct / len(leading) if leading else None,
+            "error_categories": categories,
+            "invalid_or_exception_count": sum(v for k, v in categories.items() if k not in ("correct", "wrong_digits"))}

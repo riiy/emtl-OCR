@@ -1,6 +1,6 @@
 # P4.2 Benchmark Implementation and Acceptance
 
-**Status: implementation in progress; no formal Test predictions or benchmark metrics have been produced by this change.**
+**Status: Validation Pilot passed; Final Preflight implementation and physical verification pending. No completed formal Test run.**
 
 ## 1. Scope
 
@@ -46,3 +46,17 @@ Implement a reproducible offline comparison of tiny-CNN, ddddOCR 1.4.11 and dddd
 - No Test result is used to tune any engine.
 - The harness's unit tests and GitHub Actions are not substitutes for the physical-host Benchmark.
 - This implementation PR does not claim P4.2 final acceptance. Actual benchmark evidence must be generated on the dedicated host, inspected, and committed separately before P4.2 can be closed.
+
+## 5. Final Preflight gates
+
+| Gate | Requirement | Status |
+|---|---|---|
+| FP-01 | Successful no-Turbo Pilot, 300 hot rows and six cold rows; restore CPU settings | PASS (uploaded Pilot evidence) |
+| FP-02 | Exact original locks and rebuilt environments from verified wheel hashes; pip check | Tool implemented; physical verification pending |
+| FP-03 | 220/220 decoded agreement with P4.1 reference, 210/220 correct under Python 3.11.11 | Pending physical verification |
+| FP-04 | Actual ORT session options, loaded model identity, environment size and idle worker check | Implemented; pending physical verification |
+| FP-05 | Evaluator coverage and label identity, centered bootstrap, character/leading-zero/error metrics | Implemented; CI and Pilot re-evaluation pending |
+| FP-06 | Private mount/network namespace probe; ordinary non-root workers | Implemented; physical verification pending |
+| FP-07 | Independent review, current CI, receipt and final readiness decision | Pending |
+
+Do not run formal Test before FP-02 through FP-07 are verified. Preserve all previous failure evidence and do not tune from Test. The initial smoke-passed environments are retained; the exact rebuilt environments are used for formal execution. Only decoded predictions are compared in FP-03, not preprocessing tensors or logits.

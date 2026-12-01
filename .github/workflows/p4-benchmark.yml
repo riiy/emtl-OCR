@@ -36,3 +36,5 @@ jobs:
           python tools/benchmark_preflight.py --help
           python tools/run_benchmark.py --help
           python tools/evaluate_benchmark.py --help
+          python tools/final_benchmark_preflight.py --help
+          python tools/run_isolated_benchmark.py --help
