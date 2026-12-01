@@ -12,12 +12,13 @@ import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from benchmark.plan import ENGINES, build_plan, load_test_ids, write_plan
-from benchmark.environment import CPU2_LIMIT, TEMPERATURE_LIMIT, assert_no_throttle, throttle_counters, wait_for_stability, package_temperature
+from benchmark.plan import ENGINES, build_plan, load_test_ids, load_pilot_ids, write_plan
+from benchmark.environment import CPU2_LIMIT, TEMPERATURE_LIMIT, assert_no_throttle, throttle_counters, wait_for_stability, package_temperature, EnvironmentGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_DIR = ROOT / "models" / "tiny-cnn"
@@ -200,17 +201,19 @@ def _load_environment_locks(env_root: Path) -> dict[str, Any]:
     return locks
 
 
-def _check_dataset(dataset: Path) -> tuple[list[str], dict[str, Any]]:
+def _check_dataset(dataset: Path, *, validation_pilot=False) -> tuple[list[str], dict[str, Any]]:
     manifest_path = dataset / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    ids = load_test_ids(dataset)
+    ids = load_pilot_ids(dataset) if validation_pilot else load_test_ids(dataset)
     missing = [image_id for image_id in ids if not (dataset / "images" / f"{image_id}.jpg").is_file()]
     if missing:
-        raise RuntimeError(f"Missing {len(missing)} fixed Test images")
+        raise RuntimeError(f"Missing {len(missing)} selected images")
     corrupt = [image_id for image_id in ids if sha256_file(dataset / "images" / f"{image_id}.jpg") != image_id]
     if corrupt:
-        raise RuntimeError(f"SHA-256 filename mismatch for {len(corrupt)} fixed Test images")
-    return ids, {"manifest_sha256": sha256_file(manifest_path), "test_count": len(ids),
+        raise RuntimeError(f"SHA-256 filename mismatch for {len(corrupt)} selected images")
+    return ids, {"manifest_sha256": sha256_file(manifest_path), "image_count": len(ids),
+                 "dataset_split": "validation" if validation_pilot else "test",
+                 "test_count": 0 if validation_pilot else len(ids),
                  "test_membership_sha256": manifest.get("test_membership_sha256")}
 
 
@@ -303,6 +306,8 @@ def _send_batch(process: subprocess.Popen, paths: list[Path], on_record=None, *,
         payload = json.loads(line)
         if payload.get("type") != "prediction":
             raise RuntimeError(f"Unexpected worker response: {payload}")
+        if payload.get("image_id") != path.stem:
+            raise RuntimeError(f"Worker returned the wrong image ID: expected {path.stem}")
         records.append(payload)
         if on_record:
             on_record(payload)
@@ -335,19 +340,42 @@ def _stop_worker(process: subprocess.Popen) -> None:
 def _start_monitor(pid: int, run_dir: Path) -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
-    return subprocess.Popen(
+    process = subprocess.Popen(
         [sys.executable, "-m", "benchmark.monitor", "--pid", str(pid), "--cpu", "1", "--interval", "0.01"],
-        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
     )
+    process._benchmark_reader = WorkerLineReader(process.stdout)
+    try:
+        line = _read_worker_line(process, 10)
+        if not line:
+            raise RuntimeError("RSS monitor exited before READY")
+        ready = json.loads(line)
+        if ready.get("type") != "ready" or ready.get("cpu_affinity") != [1]:
+            raise RuntimeError(f"Invalid RSS monitor READY: {ready}")
+        return process
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.communicate(timeout=5)
+        raise
 
 
 def _stop_monitor(process: subprocess.Popen) -> dict:
     if process.poll() is None:
         process.send_signal(signal.SIGTERM)
-    stdout, stderr = process.communicate(timeout=10)
-    if process.returncode != 0:
-        raise RuntimeError(f"RSS monitor failed: {stderr.strip()}")
-    result = json.loads(stdout.strip().splitlines()[-1])
+    try:
+        line = _read_worker_line(process, 10)
+        process.wait(timeout=10)
+        if process.returncode != 0 or not line:
+            error = process.stderr.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"RSS monitor failed: {error.strip()}")
+        result = json.loads(line)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdout.close()
+        process.stderr.close()
     if result.get("cpu_affinity") != [1]:
         raise RuntimeError(f"RSS monitor is not restricted to CPU 1: {result.get('cpu_affinity')}")
     return result
@@ -386,8 +414,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
         raise RuntimeError("The approved CPU 0-3 topology is unavailable")
     original_affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
     dataset = args.dataset.resolve()
-    ids, dataset_info = _check_dataset(dataset)
-    plan = build_plan(dataset, args.seed)
+    ids, dataset_info = _check_dataset(dataset, validation_pilot=args.validation_pilot)
+    plan = build_plan(dataset, args.seed, validation_pilot=args.validation_pilot)
+    image_count = len(ids)
     run_dir = args.output_dir.resolve()
     if run_dir.exists() and any(run_dir.iterdir()):
         raise RuntimeError(f"Output directory is not empty: {run_dir}")
@@ -400,7 +429,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
                      lock_destination / f"{engine}.json")
     plan_sha = write_plan(run_dir / "execution-plan.json", plan)
     _write_json(run_dir / "run-metadata.json", {
-        "status": "RUNNING", "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "status": "RUNNING", "run_kind": "validation_pilot" if args.validation_pilot else "formal_test",
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "seed": args.seed, "execution_plan_sha256": plan_sha, "dataset": dataset_info,
         "host_identity": host_identity,
         "environment_locks": {engine: {"host_python_version": environment_locks[engine]["host_python_version"],
@@ -411,6 +441,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
     })
 
     original_governors = {}
+    guard = None
+    guard_summary = None
     workers: dict[str, subprocess.Popen] = {}
     failures = []
     event_stream = (run_dir / "run-events.jsonl").open("w", encoding="utf-8")
@@ -449,12 +481,16 @@ def run_benchmark(args: argparse.Namespace) -> int:
         original_governors = _set_performance()
         performance_snapshot = system_snapshot()
         record_event("cpu_governors_set", governor="performance", original=original_governors)
-        stability = wait_for_stability(throttle_baseline)
+        samples = deque()
+        stability = wait_for_stability(throttle_baseline, samples)
+        guard = EnvironmentGuard(throttle_baseline, original_governors, samples)
+        guard.start()
         idle_util = stability["cpu_utilization_percent"]["2"]
         record_event("preflight_complete", stability=stability, host_identity=host_identity)
         image_path = lambda image_id: dataset / "images" / f"{image_id}.jpg"
 
         def check_phase():
+            guard.check()
             assert_no_throttle(throttle_baseline, throttle_counters())
             if package_temperature() > TEMPERATURE_LIMIT:
                 raise RuntimeError("Package temperature exceeds 80 C")
@@ -474,6 +510,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     record_event("cold_worker_ready", engine=engine, block=block["block"], pid=process.pid,
                                  cold_start_ns=cold_ns, metadata=ready["metadata"])
                     first = _send_batch(process, [image_path(block["image_id"])])[0]
+                    check_phase()
                     record_event("cold_first_inference_complete", engine=engine, block=block["block"],
                                  image_id=block["image_id"], latency_ns=first["latency_ns"], error=first["error"])
                     cold_rows.append({"engine": engine, "block": block["block"], "order_index": order_index,
@@ -512,15 +549,17 @@ def run_benchmark(args: argparse.Namespace) -> int:
         warmup_paths = [image_path(image_id) for image_id in plan["warmup_image_order"]]
         for engine in ENGINES:
             check_phase()
-            record_event("warmup_started", engine=engine, images=200)
+            record_event("warmup_started", engine=engine, images=image_count)
             warmup_errors = []
             def record_warmup_error(record):
+                guard.check()
                 if record["error"]:
                     warmup_errors.append({"image_id": record["image_id"], "error": record["error"]})
             _send_batch(workers[engine], warmup_paths, on_record=record_warmup_error)
             record_event("warmup_errors", engine=engine, errors=warmup_errors)
             memory[engine]["post_warmup_rss_mib"] = _rss_mib(workers[engine].pid)
-            record_event("warmup_completed", engine=engine, images=200,
+            check_phase()
+            record_event("warmup_completed", engine=engine, images=image_count,
                          post_warmup_rss_mib=memory[engine]["post_warmup_rss_mib"])
             if memory[engine]["post_warmup_rss_mib"] is None:
                 raise RuntimeError(f"Cannot read post-warmup RSS for {engine}")
@@ -552,6 +591,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     latency_file.flush()
                     prediction_file.flush()
                     all_prediction_file.flush()
+                    guard.check()
 
                 try:
                     try:
@@ -559,7 +599,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     except Exception as exc:
                         failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
                                          "stage": "hot_round", "engine": engine, "round": round_info["round"],
-                                         "completed_images": persisted["count"], "expected_images": 200,
+                                         "completed_images": persisted["count"], "expected_images": image_count,
                                          "error": f"{type(exc).__name__}: {exc}"})
                         raise
                 finally:
@@ -591,8 +631,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     if cpu2:
                         memory[engine]["cpu2_utilization_percent_max"] = max(memory[engine]["cpu2_utilization_percent_max"], cpu2["max"])
                         memory[engine]["cpu2_utilization_percent_means"].append(cpu2["mean"])
-                        if monitor_result["elapsed_seconds"] >= 60 and cpu2["mean"] > CPU2_LIMIT:
-                            raise RuntimeError(f"CPU 2 idle check failed during hot run: mean utilization {cpu2['mean']:.2f}% exceeds 1%")
+                        # The continuous guard enforces rolling 60-second windows across batches.
+                        guard.check()
                     for key, value in monitor_result.get("thermal_throttle_counter_delta", {}).items():
                         memory[engine]["thermal_throttle_counter_delta"][key] = memory[engine]["thermal_throttle_counter_delta"].get(key, 0) + value
                         if value > 0:
@@ -609,6 +649,11 @@ def run_benchmark(args: argparse.Namespace) -> int:
         record_event("benchmark_failure", error=f"{type(exc).__name__}: {exc}")
         status = "FAILED"
     finally:
+        if guard is not None:
+            guard_summary = guard.stop()
+            if guard_summary["violation"] is not None:
+                failures.append({"stage": "environment_guard", "error": guard_summary["violation"]["error"]})
+                record_event("environment_guard_failure", **guard_summary["violation"])
         for engine, process in workers.items():
             try:
                 _stop_worker(process)
@@ -645,6 +690,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "cpu2_idle_utilization_percent_before_run": idle_util if "idle_util" in locals() else None,
             "cpu2_idle_threshold_percent": CPU2_LIMIT,
             "stability": stability if "stability" in locals() else None,
+            "continuous_guard": guard_summary,
             "governor_restore_errors": restore_errors,
             "engine_metadata": engine_metadata,
         })
@@ -664,6 +710,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     if status != "COMPLETED":
         cause = failures[-1]["error"] if failures else "unknown error"
         raise RuntimeError(f"Benchmark failed: {cause}; partial evidence preserved at {run_dir}")
+    print(json.dumps({"status": status, "run_kind": metadata["run_kind"], "run_dir": str(run_dir)}))
     return 0
 
 
@@ -703,11 +750,16 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--env-root", type=Path, default=DEFAULT_ENV_ROOT)
     parser.add_argument("--seed", type=int, default=20261201)
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "p4-benchmark" / ("run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--validation-pilot", action="store_true", help="20 fixed Validation images; not formal Test evidence")
     parser.add_argument("--environment-only", action="store_true", help="Check physical host stability and restore governors; no dataset inference")
     args = parser.parse_args()
     if args.environment_only:
         return check_environment_only()
+    if args.output_dir is None:
+        base = ROOT / ("outputs" if args.validation_pilot else "results") / "p4-benchmark"
+        prefix = "validation-pilot-" if args.validation_pilot else "run-"
+        args.output_dir = base / (prefix + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     return run_benchmark(args)
 
 

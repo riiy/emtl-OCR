@@ -7,12 +7,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from benchmark.plan import ENGINES, build_plan, write_plan
+from benchmark.plan import ENGINES, build_plan, write_plan, load_pilot_ids, load_test_ids
 from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, wilson_interval, bootstrap_latency
 from benchmark.engines import make_single_thread_session_factory
 from benchmark.runner import WorkerLineReader, _send_batch
 from benchmark.worker import normalize_prediction
-from benchmark.environment import summarize_window, assert_no_throttle
+from benchmark.environment import summarize_window, assert_no_throttle, EnvironmentGuard
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,18 @@ class BenchmarkPlanTests(unittest.TestCase):
             self.assertEqual(set(round_info["engine_order"]), set(ENGINES))
             self.assertEqual(len(round_info["image_order"]), 200)
             self.assertEqual(len(set(round_info["image_order"])), 200)
+
+    def test_validation_pilot_is_separate_and_fixed(self):
+        plan = build_plan(ROOT / "datasets", seed=77, validation_pilot=True)
+        ids = load_pilot_ids(ROOT / "datasets")
+        self.assertEqual(len(ids), 20)
+        self.assertFalse(set(ids) & set(load_test_ids(ROOT / "datasets")))
+        self.assertEqual(plan["test_count"], 0)
+        self.assertEqual(plan["dataset_split"], "validation")
+        self.assertEqual(len(plan["cold_start_blocks"]), 2)
+        self.assertEqual(len(plan["hot_rounds"]), 5)
+        for row in plan["hot_rounds"]:
+            self.assertEqual(set(row["image_order"]), set(ids))
 
     def test_plan_hash_is_stable(self):
         plan = build_plan(ROOT / "datasets", seed=91)
@@ -156,14 +169,33 @@ class BenchmarkContractTests(unittest.TestCase):
         self.assertEqual(normalize_prediction("１２３４")[2], "invalid_prediction_format")
 
     def test_stability_windows_and_limits(self):
-        def samples(load, final_temp=66000, end=120):
-            return [(t, {cpu: (100*t, (100-load if cpu == 2 else 100)*t)
+        def samples(load, final_temp=66000, end=120, cpu0=0):
+            loads = {0: cpu0, 1: 20, 2: load, 3: 30}
+            return [(t, {cpu: (100*t, (100-loads[cpu])*t)
                          for cpu in range(4)}, final_temp if t == end else 66000)
                     for t in range(end+1)]
-        self.assertTrue(summarize_window(samples(1))["ready"])
-        self.assertFalse(summarize_window(samples(2))["ready"])
-        self.assertFalse(summarize_window(samples(0, 69000))["ready"])
+        self.assertTrue(summarize_window(samples(5, 79000, cpu0=10))["ready"])
+        self.assertFalse(summarize_window(samples(6))["ready"])
+        self.assertFalse(summarize_window(samples(0, 81000))["ready"])
+        self.assertFalse(summarize_window(samples(0, cpu0=11))["ready"])
         self.assertFalse(summarize_window(samples(0, end=119))["ready"])
+
+    def test_guard_enforces_rolling_window_across_short_batches(self):
+        ticks = {cpu: (6000, 6000) for cpu in range(4)}
+        baseline = {"counter": 0}
+        with patch("benchmark.environment.throttle_counters", return_value=baseline), \
+             patch("benchmark.environment.package_temperature", return_value=70000), \
+             patch("benchmark.environment.time.monotonic", return_value=60), \
+             patch("benchmark.environment.cpu_ticks", return_value={**ticks, 2: (6000, 5700)}):
+            guard = EnvironmentGuard(baseline, {}, [(0, {cpu: (0, 0) for cpu in range(4)}, 66000)])
+            guard._sample()
+            self.assertEqual(guard.summary["cpu2_60s_max_percent"], 5.0)
+        with patch("benchmark.environment.throttle_counters", return_value=baseline), \
+             patch("benchmark.environment.package_temperature", return_value=70000), \
+             patch("benchmark.environment.time.monotonic", return_value=61), \
+             patch("benchmark.environment.cpu_ticks", return_value={**ticks, 2: (6100, 5700)}):
+            with self.assertRaisesRegex(RuntimeError, "rolling utilization"):
+                guard._sample()
 
     def test_throttle_change_is_rejected(self):
         assert_no_throttle({"counter": 0}, {"counter": 0})

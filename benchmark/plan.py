@@ -17,11 +17,21 @@ def load_test_ids(dataset_dir: Path) -> list[str]:
     return list(ids)
 
 
-def build_plan(dataset_dir: Path, seed: int = 20261201) -> dict[str, Any]:
-    ids = load_test_ids(dataset_dir)
+def load_pilot_ids(dataset_dir: Path) -> list[str]:
+    manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
+    validation = manifest["baseline_membership"]["validation"]
+    if len(validation) != 220 or len(set(validation)) != 220:
+        raise ValueError("Expected 220 unique Validation images")
+    if set(validation) & set(load_test_ids(dataset_dir)):
+        raise ValueError("Validation and Test membership overlap")
+    return list(validation[:20])
+
+
+def build_plan(dataset_dir: Path, seed: int = 20261201, *, validation_pilot: bool = False) -> dict[str, Any]:
+    ids = load_pilot_ids(dataset_dir) if validation_pilot else load_test_ids(dataset_dir)
     rng = random.Random(seed)
     cold_blocks = []
-    for block in range(10):
+    for block in range(2 if validation_pilot else 10):
         cold_blocks.append({
             "block": block + 1,
             "engine_order": rng.sample(list(ENGINES), len(ENGINES)),
@@ -38,7 +48,9 @@ def build_plan(dataset_dir: Path, seed: int = 20261201) -> dict[str, Any]:
         "schema_version": 1,
         "seed": seed,
         "engines": list(ENGINES),
-        "test_count": 200,
+        "dataset_split": "validation" if validation_pilot else "test",
+        "image_count": len(ids),
+        "test_count": 0 if validation_pilot else len(ids),
         "cold_start_blocks": cold_blocks,
         "warmup_image_order": rng.sample(ids, len(ids)),
         "hot_rounds": hot_rounds,

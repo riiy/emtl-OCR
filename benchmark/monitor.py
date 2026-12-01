@@ -98,6 +98,8 @@ def main() -> int:
                 if total_delta > 0:
                     cpu_util[cpu].append(100.0 * (total_delta - idle_delta) / total_delta)
             cpu_previous[cpu] = current
+        if len(rss) == 1:
+            print(json.dumps({"type": "ready", "cpu_affinity": sorted(os.sched_getaffinity(0))}), flush=True)
         time.sleep(args.interval)
     usage = resource.getrusage(resource.RUSAGE_SELF)
     cpu_final = {cpu: _cpu_stat(cpu) for cpu in range(4)}
@@ -116,13 +118,13 @@ def main() -> int:
         "rss_peak_mib": max(rss) / 1024 if rss else None, "rss_final_mib": rss[-1] / 1024 if rss else None,
         "temperature_millicelsius": {"first": temperatures[0], "min": min(temperatures), "max": max(temperatures), "last": temperatures[-1]} if temperatures else None,
         "cpu0_frequency_khz": {"first": frequencies[0], "min": min(frequencies), "max": max(frequencies), "last": frequencies[-1]} if frequencies else None,
-        "cpu_utilization_percent": {str(cpu): {"mean": cpu_means[cpu], "max": max(values)}
-                                    for cpu, values in cpu_util.items() if values and cpu in cpu_means},
+        "cpu_utilization_percent": {str(cpu): {"mean": cpu_means[cpu], "max": max(values) if values else cpu_means[cpu]}
+                                    for cpu, values in cpu_util.items() if cpu in cpu_means},
         "thermal_throttle_counter_delta": throttle_delta,
         "elapsed_seconds": time.monotonic() - started,
         "monitor_cpu_seconds": usage.ru_utime + usage.ru_stime,
     }
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=True), flush=True)
     return 0
 
 

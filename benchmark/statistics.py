@@ -52,10 +52,10 @@ def percentile(values: list[float], probability: float) -> float:
 
 
 def bootstrap_latency(left: dict[str, list[int]], right: dict[str, list[int]], *,
-                      iterations: int = 10_000, seed: int = 20261202) -> dict:
-    ids = sorted(set(left) & set(right))
-    if len(ids) != 200:
-        raise ValueError(f"paired bootstrap requires 200 shared images, found {len(ids)}")
+                      iterations: int = 10_000, seed: int = 20261202, image_count: int = 200) -> dict:
+    ids = sorted(left)
+    if set(left) != set(right) or len(ids) != image_count:
+        raise ValueError(f"paired bootstrap requires {image_count} shared images, found {len(ids)}")
     if any(len(left[i]) != 5 or len(right[i]) != 5 for i in ids):
         raise ValueError("each image must have exactly five latency observations")
     rng = random.Random(seed)

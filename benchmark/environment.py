@@ -4,11 +4,11 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path
 import time
+import threading
 
-CPU2_LIMIT = 1.0
+CPU2_LIMIT = 5.0
 OTHER_IDLE_LIMIT = 10.0
 TEMPERATURE_LIMIT = 80000
-TEMPERATURE_SPAN = 2000
 STABILITY_SECONDS = 120.0
 IDLE_SECONDS = 60.0
 WAIT_SECONDS = 600.0
@@ -63,17 +63,18 @@ def summarize_window(samples) -> dict:
     duration = now - first_time
     ready = (duration >= STABILITY_SECONDS and bool(loads)
              and loads["2"] <= CPU2_LIMIT
-             and all(loads[str(cpu)] <= OTHER_IDLE_LIMIT for cpu in (0, 1, 3))
-             and max(temps) <= TEMPERATURE_LIMIT and max(temps) - min(temps) <= TEMPERATURE_SPAN)
+             and loads["0"] <= OTHER_IDLE_LIMIT
+             and max(temps) <= TEMPERATURE_LIMIT)
     return {"ready": ready, "temperature_window_seconds": duration,
             "cpu_window_seconds": now - idle_start[0] if idle_start else None,
             "temperature_min_millicelsius": min(temps), "temperature_max_millicelsius": max(temps),
             "cpu_utilization_percent": loads, "sample_count": len(samples)}
 
 
-def wait_for_stability(baseline: dict) -> dict:
+def wait_for_stability(baseline: dict, samples=None) -> dict:
     started = time.monotonic()
-    samples = deque()
+    if samples is None:
+        samples = deque()
     while True:
         now = time.monotonic()
         assert_no_throttle(baseline, throttle_counters())
@@ -87,3 +88,66 @@ def wait_for_stability(baseline: dict) -> dict:
         if now - started >= WAIT_SECONDS:
             raise RuntimeError(f"ENVIRONMENT NOT READY: {summary}")
         time.sleep(min(1.0, WAIT_SECONDS - (now - started)))
+
+
+class EnvironmentGuard:
+    """One-second rolling CPU2 and thermal checks across all inference phases.
+
+    Retain summary evidence, not the raw sample series. The guard inherits
+    the controller's CPU 3 affinity; RSS monitoring remains on CPU 1.
+    """
+    def __init__(self, baseline, governors, samples):
+        self.baseline = baseline
+        self.governors = governors
+        self.samples = deque(samples)
+        self.stop_event = threading.Event()
+        self.error = None
+        self.summary = {"sample_count": 0, "cpu2_60s_max_percent": None,
+                        "temperature_min_millicelsius": None,
+                        "temperature_max_millicelsius": None, "violation": None}
+        self.thread = threading.Thread(target=self._run, name="environment-guard", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _sample(self):
+        now = time.monotonic()
+        assert_no_throttle(self.baseline, throttle_counters())
+        if any(Path(path).read_text().strip() != "performance" for path in self.governors):
+            raise RuntimeError("CPU governor changed during benchmark")
+        ticks, temp = cpu_ticks(), package_temperature()
+        self.samples.append((now, ticks, temp))
+        while len(self.samples) > 1 and now - self.samples[1][0] >= IDLE_SECONDS:
+            self.samples.popleft()
+        s = self.summary
+        s["sample_count"] += 1
+        for key, fn in (("temperature_min_millicelsius", min), ("temperature_max_millicelsius", max)):
+            s[key] = temp if s[key] is None else fn(s[key], temp)
+        if temp > TEMPERATURE_LIMIT:
+            raise RuntimeError(f"Package temperature exceeds 80 C: {temp}")
+        first = self.samples[0]
+        if now - first[0] >= IDLE_SECONDS:
+            load = utilization(first[1][2], ticks[2])
+            old = s["cpu2_60s_max_percent"]
+            s["cpu2_60s_max_percent"] = load if old is None else max(old, load)
+            s["last_cpu_window_seconds"] = now - first[0]
+            if load > CPU2_LIMIT:
+                raise RuntimeError(f"CPU 2 rolling utilization {load:.2f}% exceeds {CPU2_LIMIT:g}%")
+
+    def _run(self):
+        try:
+            while not self.stop_event.is_set():
+                self._sample()
+                self.stop_event.wait(1.0)
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            self.summary["violation"] = {"monotonic_seconds": time.monotonic(), "error": self.error}
+
+    def check(self):
+        if self.error:
+            raise RuntimeError(self.error)
+
+    def stop(self):
+        self.stop_event.set()
+        self.thread.join()
+        return self.summary

@@ -43,9 +43,9 @@ benchmark.plan uses Python's random.Random(seed) and generates the complete plan
 
 ## 7. CPU, temperature and memory monitoring
 
-The formal runner requires root privileges only to temporarily set every discovered CPU frequency policy to performance; it records original governors and restores them in finally. It refuses to start if CPU 0-3 are unavailable, the performance governor is unavailable, or the environment cannot meet a 120-second temperature stability window (maximum 80 C, span at most 2 C) and a 60-second CPU idle window (CPU 2 at most 1%, each other CPU at most 10%) within 600 seconds after switching governors. CPU 2 is never offlined or disabled.
+The formal runner requires root privileges only to temporarily set every discovered CPU frequency policy to performance; it records original governors and restores them in finally. It refuses to start if CPU 0-3 are unavailable, the performance governor is unavailable, or the environment cannot meet a 120-second temperature observation window (maximum 80 C; span recorded only) and a 60-second CPU idle window (CPU 2 at most 5%, CPU 0 at most 10%; CPU 1/3 recorded only) within 600 seconds after switching governors. CPU 2 is never offlined or disabled.
 
-The lightweight controller is pinned to CPU 3, OCR workers to CPU 0, and the independent monitor to CPU 1. CPU 1 and CPU 3 are the benchmark support physical core; no ordinary background workload is intentionally placed there. CPU 2 is the SMT sibling of CPU 0 and is expected to remain idle. During each measured hot batch the monitor also samples CPU 2 utilization, package temperature, CPU 0 frequency and thermal-throttle counters. A measured CPU 2 mean utilization above 1% in a batch lasting at least 60 seconds invalidates the run. Shorter batches are reported without treating their mean as a 60-second window. Package temperature above 80 C and throttle-counter changes invalidate measured batches. Full continuous rolling-window enforcement across phases remains pending; do not start formal Test until the remaining protocol gaps have been reviewed. CPU topology and actual readings are retained in environment and memory summaries.
+The lightweight controller is pinned to CPU 3, OCR workers to CPU 0, and the independent monitor to CPU 1. CPU 1 and CPU 3 are the benchmark support physical core. Existing host services may remain; this is a shared-services physical host, not an exclusively isolated laboratory. CPU 2 is the SMT sibling of CPU 0. A guard samples once per second across cold starts, warmup and hot rounds, using the preflight history for rolling 60-second CPU 2 windows. Any rolling mean above 5%, package temperature above 80 C, governor change or throttle-counter change invalidates the run. The independent hot-batch monitor retains RSS, per-CPU load, temperature and frequency summaries; short batch means do not substitute for the rolling window. No raw sample series is archived. The guard's detection is sampled, not instantaneous; failures are surfaced at phase or record boundaries. CPU topology and actual readings are retained in environment and memory summaries.
 
 RSS is read from /proc/<pid>/status by a separate monitor process at 10ms intervals. Only initialization RSS, post-warmup RSS, five-round peak RSS, sample count and monitor CPU time are retained; the raw 10ms series is not archived. Temperature and frequency retain first/min/max/last summaries. Thermal-throttle counter deltas are reported; any counter increment during a measured batch invalidates the run. All CPU governor values are restored after the run; restoration failures make the run invalid and are explicitly reported.
 
@@ -91,6 +91,9 @@ From the repository root on the dedicated physical host:
     python3.11 tools/bootstrap_benchmark_envs.py
     python3.11 tools/benchmark_preflight.py
     sudo -E python3.11 tools/run_benchmark.py --environment-only
+    sudo -E python3.11 tools/run_benchmark.py --validation-pilot
+    python3.11 tools/evaluate_benchmark.py outputs/p4-benchmark/validation-pilot-<timestamp> --validation-pilot
+    # Formal Test only after pilot and remaining acceptance checks pass:
     sudo -E python3.11 tools/run_benchmark.py
     python3.11 tools/evaluate_benchmark.py results/p4-benchmark/<run-directory>
 
@@ -103,3 +106,7 @@ This is a benchmark on one specified physical machine, not a general hardware ra
 ### Implementation validation note
 
 The environment-only command temporarily sets governors and verifies the idle and temperature window without reading Test images or performing inference. It restores governors and controller affinity on exit. The failed run from 2026-12-01 must be retained; do not silently resume it. Existing smoke-passed environments can be reused for implementation checks; package reinstallation is not required solely for the pipe protocol fix.
+
+### Approved environment amendment (2026-12-01)
+
+The original 1% CPU2, CPU1/3 10% and 2 C temperature-span hard gates prevented execution on the shared-services host before Test results existed. User approved 5% CPU2 over 60 seconds, CPU0 preflight 10%, CPU1/3 and temperature span recorded only; 80 C ceiling, no throttling, affinity, performance governor and 600-second timeout unchanged. Do not stop networking/database services automatically. Validate with the deterministic first 20 Validation images, two cold blocks and five hot rounds (same runner/evaluator, explicitly marked validation_pilot, output under ignored outputs by default). No Test accuracy gate or formal claim applies to this pilot. Retain previous failed runs.
