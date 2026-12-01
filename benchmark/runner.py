@@ -318,6 +318,16 @@ def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _restore_output_owner(run_dir: Path) -> None:
+    uid_raw, gid_raw = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if not uid_raw or not gid_raw:
+        return
+    uid, gid = int(uid_raw), int(gid_raw)
+    for path in sorted(run_dir.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        os.chown(path, uid, gid)
+    os.chown(run_dir, uid, gid)
+
+
 def _write_checksums(run_dir: Path) -> None:
     records = {}
     for path in sorted(run_dir.rglob("*")):
@@ -589,6 +599,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                          "governor_restore_errors": restore_errors})
         _write_json(run_dir / "run-metadata.json", metadata)
         _write_checksums(run_dir)
+        _restore_output_owner(run_dir)
     if restore_errors:
         raise RuntimeError("Benchmark ended but CPU governor restoration failed: " + "; ".join(restore_errors))
     if status != "COMPLETED":
