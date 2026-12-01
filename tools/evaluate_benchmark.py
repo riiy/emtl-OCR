@@ -252,6 +252,7 @@ def main() -> int:
         cpu2_mean_max = max(cpu2_means) if cpu2_means else float("nan")
         report_lines.append(f"| {engine} | {item['initialization_rss_mib']:.2f} | {item['post_warmup_rss_mib']:.2f} | {item['peak_rss_mib']:.2f} | {cpu2_mean_max:.2f} |")
     report_lines += ["", "## Interpretation", "", ("Validation pilot only; do not use these numbers as formal Test evidence. " if args.validation_pilot else "The fixed Test set is public. ") + "Results characterize this dataset and the recorded physical host only. ddddOCR native defaults are retained except for the disclosed ONNX Runtime single-thread cap. See statistics.json and environment.json for detailed evidence.", ""]
+    report_lines += ["", "## CPU configuration", "", "CPU profile: " + str(metadata.get("cpu_profile", "legacy/unspecified")) + ". See environment.json for original, active and restored CPU settings."]
     (run_dir / "report.md").write_text("\n".join(report_lines), encoding="utf-8")
     manifest = json.loads((run_dir / "sha256-manifest.json").read_text(encoding="utf-8"))
     for path in (run_dir / "errors.csv", run_dir / "statistics.json", run_dir / "report.md"):

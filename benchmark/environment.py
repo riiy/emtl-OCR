@@ -71,13 +71,15 @@ def summarize_window(samples) -> dict:
             "cpu_utilization_percent": loads, "sample_count": len(samples)}
 
 
-def wait_for_stability(baseline: dict, samples=None) -> dict:
+def wait_for_stability(baseline: dict, samples=None, check_configuration=None) -> dict:
     started = time.monotonic()
     if samples is None:
         samples = deque()
     while True:
         now = time.monotonic()
         assert_no_throttle(baseline, throttle_counters())
+        if check_configuration is not None:
+            check_configuration()
         samples.append((now, cpu_ticks(), package_temperature()))
         while len(samples) > 1 and now - samples[1][0] >= STABILITY_SECONDS:
             samples.popleft()
@@ -96,9 +98,10 @@ class EnvironmentGuard:
     Retain summary evidence, not the raw sample series. The guard inherits
     the controller's CPU 3 affinity; RSS monitoring remains on CPU 1.
     """
-    def __init__(self, baseline, governors, samples):
+    def __init__(self, baseline, governors, samples, check_configuration=None):
         self.baseline = baseline
         self.governors = governors
+        self.check_configuration = check_configuration
         self.samples = deque(samples)
         self.stop_event = threading.Event()
         self.error = None
@@ -115,6 +118,8 @@ class EnvironmentGuard:
         assert_no_throttle(self.baseline, throttle_counters())
         if any(Path(path).read_text().strip() != "performance" for path in self.governors):
             raise RuntimeError("CPU governor changed during benchmark")
+        if self.check_configuration is not None:
+            self.check_configuration()
         ticks, temp = cpu_ticks(), package_temperature()
         self.samples.append((now, ticks, temp))
         while len(self.samples) > 1 and now - self.samples[1][0] >= IDLE_SECONDS:

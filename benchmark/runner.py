@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmark.plan import ENGINES, build_plan, load_test_ids, load_pilot_ids, write_plan
+from benchmark.cpu_control import snapshot_cpu, apply_cpu, check_cpu, restore_cpu
 from benchmark.environment import CPU2_LIMIT, TEMPERATURE_LIMIT, assert_no_throttle, throttle_counters, wait_for_stability, package_temperature, EnvironmentGuard
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -126,49 +127,6 @@ def system_snapshot() -> dict[str, Any]:
     }
 
 
-def _set_performance() -> dict[str, str]:
-    policies = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*"))
-    original = {}
-    for policy in policies:
-        governor = policy / "scaling_governor"
-        try:
-            original[str(governor)] = governor.read_text().strip()
-            available = (policy / "scaling_available_governors").read_text().split()
-            if "performance" not in available:
-                raise RuntimeError(f"performance governor unavailable for {policy}")
-        except OSError as exc:
-            raise RuntimeError(f"Cannot inspect CPU governor for {policy}: {exc}") from exc
-    if not original:
-        raise RuntimeError("No CPU frequency governor policies found")
-    changed = []
-    try:
-        for path in original:
-            Path(path).write_text("performance")
-            changed.append(path)
-            if Path(path).read_text().strip() != "performance":
-                raise OSError(f"Governor readback failed: {path}")
-    except OSError as exc:
-        for path in changed:
-            try:
-                Path(path).write_text(original[path])
-            except OSError:
-                pass
-        raise RuntimeError(f"Cannot set performance governor: {exc}") from exc
-    return original
-
-
-def _restore_governors(original: dict[str, str]) -> list[str]:
-    errors = []
-    for path, value in original.items():
-        try:
-            Path(path).write_text(value)
-            if Path(path).read_text().strip() != value:
-                raise OSError("Governor restore readback mismatch")
-        except OSError as exc:
-            errors.append(f"{path}: {exc}")
-    return errors
-
-
 def _load_environment_locks(env_root: Path) -> dict[str, Any]:
     lock_root = env_root.parent / "environment-locks"
     current_python = sys.version.split()[0]
@@ -234,8 +192,9 @@ def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path) 
     process._benchmark_reader = WorkerLineReader(process.stdout)
     try:
         return process, _wait_ready(process, 180), process_started_ns
-    except Exception:
-        process.kill()
+    except (Exception, KeyboardInterrupt):
+        if process.poll() is None:
+            process.kill()
         process.wait(timeout=5)
         log.close()
         raise
@@ -438,9 +397,11 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                         "wheel_manifest_complete": environment_locks[engine]["wheel_manifest_complete"]}
                               for engine in ENGINES},
         "labels_accessed_by_prediction_runner": False,
+        "cpu_profile": "performance-no-turbo",
     })
 
-    original_governors = {}
+    original_cpu = None
+    active_cpu = None
     guard = None
     guard_summary = None
     workers: dict[str, subprocess.Popen] = {}
@@ -478,12 +439,15 @@ def run_benchmark(args: argparse.Namespace) -> int:
             os.sched_setaffinity(0, {3})  # lightweight controller only; OCR and RSS have dedicated CPUs
         before = system_snapshot()
         throttle_baseline = throttle_counters()
-        original_governors = _set_performance()
+        original_cpu = snapshot_cpu()
+        _write_json(run_dir / "cpu-original.json", original_cpu)
+        record_event("cpu_configuration_saved", original=original_cpu)
+        active_cpu = apply_cpu(original_cpu)
         performance_snapshot = system_snapshot()
-        record_event("cpu_governors_set", governor="performance", original=original_governors)
+        record_event("cpu_configuration_set", active=active_cpu)
         samples = deque()
-        stability = wait_for_stability(throttle_baseline, samples)
-        guard = EnvironmentGuard(throttle_baseline, original_governors, samples)
+        stability = wait_for_stability(throttle_baseline, samples, lambda: check_cpu(active_cpu))
+        guard = EnvironmentGuard(throttle_baseline, {}, samples, lambda: check_cpu(active_cpu))
         guard.start()
         idle_util = stability["cpu_utilization_percent"]["2"]
         record_event("preflight_complete", stability=stability, host_identity=host_identity)
@@ -492,10 +456,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
         def check_phase():
             guard.check()
             assert_no_throttle(throttle_baseline, throttle_counters())
-            if package_temperature() > TEMPERATURE_LIMIT:
-                raise RuntimeError("Package temperature exceeds 80 C")
-            if any(Path(path).read_text().strip() != "performance" for path in original_governors):
-                raise RuntimeError("CPU governor changed during benchmark")
+            temp = package_temperature()
+            if temp > TEMPERATURE_LIMIT:
+                raise RuntimeError(f"Package temperature {temp / 1000:g} C exceeds 80 C")
+            check_cpu(active_cpu)
 
         # Ten randomized cold-start blocks, each containing all three engines.
         for block in plan["cold_start_blocks"]:
@@ -519,7 +483,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                       "ready_metadata": ready["metadata"]})
                     _stop_worker(process)
                     record_event("cold_worker_shutdown", engine=engine, block=block["block"])
-                except Exception as exc:
+                except (Exception, KeyboardInterrupt) as exc:
                     failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(), "stage": "cold_start",
                                      "engine": engine, "block": block["block"], "image_id": block["image_id"],
                                      "completed_images": 0, "expected_images": 1,
@@ -617,8 +581,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
                             target["min"] = source["min"] if target["min"] is None else min(target["min"], source["min"])
                             target["max"] = source["max"] if target["max"] is None else max(target["max"], source["max"])
                     record_event("hot_batch_monitor_summary", engine=engine, round=round_info["round"], monitor=monitor_result)
-                    if temp is None or temp["max"] > TEMPERATURE_LIMIT:
-                        raise RuntimeError("Missing package temperature or temperature exceeds 80 C")
+                    if temp is None:
+                        raise RuntimeError("Missing package temperature in hot-batch monitor")
+                    if temp["max"] > TEMPERATURE_LIMIT:
+                        raise RuntimeError(f"{engine} round {round_info['round']}: package temperature {temp['max'] / 1000:g} C exceeds 80 C")
                     if monitor_result.get("sample_count", 0) <= 0 or monitor_result.get("rss_peak_mib") is None:
                         raise RuntimeError("RSS monitor produced no usable samples")
                     cpu_load = monitor_result.get("cpu_utilization_percent", {})
@@ -666,14 +632,22 @@ def run_benchmark(args: argparse.Namespace) -> int:
         prediction_file.close()
         all_prediction_file.close()
         try:
-            restore_errors = _restore_governors(original_governors) if original_governors else []
+            restore_errors = restore_cpu(original_cpu) if original_cpu is not None else []
         except Exception as exc:
-            restore_errors = [f"governor restoration exception: {type(exc).__name__}: {exc}"]
+            restore_errors = [f"CPU configuration restoration exception: {type(exc).__name__}: {exc}"]
         try:
             after = system_snapshot()
         except Exception as exc:
             after = {"snapshot_error": f"{type(exc).__name__}: {exc}"}
-        record_event("cpu_governors_restored", errors=restore_errors)
+        restored_cpu = None
+        if original_cpu is not None:
+            try:
+                restored_cpu = snapshot_cpu()
+                if restored_cpu != original_cpu:
+                    restore_errors.append("Final CPU configuration differs from saved original")
+            except Exception as exc:
+                restore_errors.append(f"Final CPU configuration readback failed: {exc}")
+        record_event("cpu_configuration_restored", errors=restore_errors, restored=restored_cpu)
         if original_affinity is not None:
             try:
                 os.sched_setaffinity(0, original_affinity)
@@ -686,6 +660,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "host_identity": host_identity,
             "before": before if "before" in locals() else None,
             "performance_governor": performance_snapshot if "performance_snapshot" in locals() else None,
+            "cpu_configuration_original": original_cpu,
+            "cpu_configuration_active": active_cpu,
+            "cpu_configuration_restored": restored_cpu,
+            "cpu_configuration_restore_errors": restore_errors,
             "after_restore": after,
             "cpu2_idle_utilization_percent_before_run": idle_util if "idle_util" in locals() else None,
             "cpu2_idle_threshold_percent": CPU2_LIMIT,
@@ -706,7 +684,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         _write_checksums(run_dir)
         _restore_output_owner(run_dir)
     if restore_errors:
-        raise RuntimeError("Benchmark ended but CPU governor restoration failed: " + "; ".join(restore_errors))
+        raise RuntimeError("Benchmark ended but CPU configuration restoration failed: " + "; ".join(restore_errors))
     if status != "COMPLETED":
         cause = failures[-1]["error"] if failures else "unknown error"
         raise RuntimeError(f"Benchmark failed: {cause}; partial evidence preserved at {run_dir}")
@@ -729,19 +707,28 @@ def check_environment_only() -> int:
     if os.geteuid() != 0:
         raise RuntimeError("Use sudo for temporary governor changes")
     original_affinity = os.sched_getaffinity(0)
-    governors = {}
+    original = None
     try:
         os.sched_setaffinity(0, {3})
         baseline = throttle_counters()
-        governors = _set_performance()
-        summary = wait_for_stability(baseline)
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        original = snapshot_cpu()
+        active = apply_cpu(original)
+        summary = wait_for_stability(baseline, check_configuration=lambda: check_cpu(active))
     finally:
-        errors = _restore_governors(governors)
+        errors = restore_cpu(original) if original is not None else []
         os.sched_setaffinity(0, original_affinity)
         if errors:
-            raise RuntimeError(f"Governor restoration failed: {errors}")
+            raise RuntimeError(f"CPU configuration restoration failed: {errors}")
+    print(json.dumps({**summary, "cpu_configuration_original": original,
+                      "cpu_configuration_active": active,
+                      "cpu_configuration_restored": snapshot_cpu()}, indent=2, sort_keys=True))
     return 0
+
+
+def _interrupt_on_sigterm(signum, frame):
+    # Use the same cleanup path as Ctrl-C. SIGKILL/power loss are not catchable.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt("SIGTERM")
 
 
 def main() -> int:
@@ -754,13 +741,17 @@ def main() -> int:
     parser.add_argument("--validation-pilot", action="store_true", help="20 fixed Validation images; not formal Test evidence")
     parser.add_argument("--environment-only", action="store_true", help="Check physical host stability and restore governors; no dataset inference")
     args = parser.parse_args()
-    if args.environment_only:
-        return check_environment_only()
-    if args.output_dir is None:
-        base = ROOT / ("outputs" if args.validation_pilot else "results") / "p4-benchmark"
-        prefix = "validation-pilot-" if args.validation_pilot else "run-"
-        args.output_dir = base / (prefix + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-    return run_benchmark(args)
+    previous = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
+    try:
+        if args.environment_only:
+            return check_environment_only()
+        if args.output_dir is None:
+            base = ROOT / ("outputs" if args.validation_pilot else "results") / "p4-benchmark"
+            prefix = "validation-pilot-" if args.validation_pilot else "run-"
+            args.output_dir = base / (prefix + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        return run_benchmark(args)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

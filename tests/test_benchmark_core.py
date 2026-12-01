@@ -13,6 +13,7 @@ from benchmark.engines import make_single_thread_session_factory
 from benchmark.runner import WorkerLineReader, _send_batch
 from benchmark.worker import normalize_prediction
 from benchmark.environment import summarize_window, assert_no_throttle, EnvironmentGuard
+from benchmark.cpu_control import snapshot_cpu, apply_cpu, check_cpu, restore_cpu
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -201,6 +202,60 @@ class BenchmarkContractTests(unittest.TestCase):
         assert_no_throttle({"counter": 0}, {"counter": 0})
         with self.assertRaisesRegex(RuntimeError, "throttle"):
             assert_no_throttle({"counter": 0}, {"counter": 1})
+
+class CPUConfigurationTests(unittest.TestCase):
+    def fake_host(self, root, turbo="0", maximum="2500000"):
+        root = Path(root)
+        (root / "intel_pstate").mkdir()
+        (root / "intel_pstate/no_turbo").write_text(turbo)
+        for number in range(4):
+            policy = root / "cpufreq" / f"policy{number}"
+            policy.mkdir(parents=True)
+            for name, value in {"scaling_governor": "schedutil", "scaling_available_governors": "schedutil performance",
+                                "scaling_min_freq": "1200000", "scaling_max_freq": maximum}.items():
+                (policy / name).write_text(value)
+        return root
+
+    def test_apply_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fake_host(tmp)
+            original = snapshot_cpu(root)
+            active = apply_cpu(original)
+            self.assertEqual(active["no_turbo"], "1")
+            check_cpu(active)
+            self.assertEqual(restore_cpu(original), [])
+            self.assertEqual(snapshot_cpu(root), original)
+
+    def test_failed_apply_is_restorable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fake_host(tmp, maximum="3100000")
+            original = snapshot_cpu(root)
+            # Mock filesystem has no automatic kernel frequency clamping.
+            with self.assertRaisesRegex(RuntimeError, "Non-turbo maximum"):
+                apply_cpu(original)
+            self.assertEqual(restore_cpu(original), [])
+            self.assertEqual(snapshot_cpu(root), original)
+
+    def test_detect_changed_turbo_and_restore_already_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fake_host(tmp, turbo="1")
+            original = snapshot_cpu(root)
+            active = apply_cpu(original)
+            (root / "intel_pstate/no_turbo").write_text("0")
+            with self.assertRaisesRegex(RuntimeError, "Turbo unexpectedly enabled"):
+                check_cpu(active)
+            self.assertEqual(restore_cpu(original), [])
+            self.assertEqual(snapshot_cpu(root), original)
+
+    def test_restore_frequency_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fake_host(tmp, maximum="3100000")
+            original = snapshot_cpu(root)
+            (root / "intel_pstate/no_turbo").write_text("1")
+            for policy in original["policies"]:
+                (Path(policy) / "scaling_max_freq").write_text("2500000")
+            self.assertEqual(restore_cpu(original), [])
+            self.assertEqual(snapshot_cpu(root), original)
 
 
 if __name__ == "__main__":
