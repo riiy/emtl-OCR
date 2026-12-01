@@ -1,0 +1,100 @@
+# P4.2 Three-Engine Benchmark Protocol
+
+**Status: implementation harness under review; formal physical-host Benchmark not yet run.**
+
+## 1. Objective and scope
+
+Compare the frozen pure-Python/Pillow tiny-CNN runtime with ddddOCR 1.4.11 and ddddOCR 1.6.1 on the same 200 images in the public fixed Test split. The dataset contains locally generated numeric images; this work does not automate authentication or interact with remote services.
+
+The formal platform is the dedicated Ubuntu 24.04 x86_64 physical host. Python is taken from the host's Ubuntu Python 3.11.* installation. Three isolated virtual environments are created from that same interpreter. Resolved package versions, the CPython executable SHA-256 and hashes for every resolved wheel are captured only after installation and Validation-split smoke inference succeed; no untested transitive dependency lock is prescribed in advance.
+
+## 2. Engines and runtime boundary
+
+| Engine | Runtime | Model/configuration |
+|---|---|---|
+| tiny-CNN | inference.runtime | committed frozen models/tiny-cnn/weights.bin + JSON metadata; Python standard library + Pillow |
+| ddddOCR 1.4.11 | native DdddOcr() defaults | original model, preprocessing and decoder; ONNX Runtime intra/inter-op threads injected as 1 |
+| ddddOCR 1.6.1 | native DdddOcr() defaults | original model, preprocessing and decoder; ONNX Runtime intra/inter-op threads injected as 1 |
+
+The ddddOCR adapter temporarily wraps onnxruntime.InferenceSession during ddddOCR construction, supplies SessionOptions(intra_op_num_threads=1, inter_op_num_threads=1), records the actual options and providers, then restores the original factory. It does not edit ddddOCR source or change OCR model/preprocessing/decoding parameters. If no configured ONNX Runtime session is observed, engine initialization fails and no formal run may proceed.
+
+## 3. Environment bootstrap and smoke test
+
+Run python3.11 tools/bootstrap_benchmark_envs.py. It creates three venvs under the ignored local outputs/p4-benchmark/envs/ directory, installs Pillow for tiny-CNN and the exact ddddOCR package versions for the other engines, then runs one inference on a Validation image. The Test labels are not opened. A successful environment record contains pip freeze --all, Python/platform identity, package versions and SHA-256 values for every resolved wheel. A failed smoke test is written as a failed probe, not represented as a frozen passing lock.
+
+The benchmark machine must already have an Ubuntu Python 3.11.* interpreter and venv support. The script does not add PPAs, modify APT sources, or install system packages. This avoids making an unreviewed system package-source change on the dedicated host.
+
+## 4. Fixed Test input and leakage prevention
+
+The prediction runner reads datasets/manifest.json to obtain the 200 IDs in baseline_membership.test, and opens only datasets/images/<id>.jpg. It never opens or passes datasets/labels.csv to an engine or worker. The evaluator is a separate program and is the only P4.2 executable that reads labels.csv.
+
+The first hot round is the formal accuracy result. Its 200 predictions are written to predictions.csv and hashed before evaluation. The evaluator verifies this hash against sha256-manifest.json before reading labels. Later rounds cannot replace the first-round predictions or select a better accuracy result.
+
+## 5. Deterministic execution plan
+
+benchmark.plan uses Python's random.Random(seed) and generates the complete plan before any inference. The default seed is 20261201. It records ten cold-start blocks, randomized engine order, each block's first-inference image, one common 200-image warmup order, and five hot rounds. Every hot round has one image order shared by all three engines and a randomized engine order. The JSON plan is hashed with SHA-256 and stored before execution.
+
+## 6. Process lifecycle and timing boundaries
+
+- Cold start: ten independent processes per engine. Parent perf_counter_ns() begins immediately before process creation and stops when the worker emits READY after imports and model initialization. The first inference after READY is timed separately. Cold-start order is randomized in ten blocks.
+- Hot phase: one fresh process per engine is initialized and kept alive for the full hot phase. Each engine processes one full 200-image warmup round. Five measured rounds follow in randomized engine order. Every image has one latency per round.
+- Worker prediction messages are streamed one image at a time to the parent. If a process exits mid-batch, already received records remain on disk, the run is marked failed, and the runner does not restart or resume the incomplete run.
+- Per-image inference exceptions or malformed non-four-digit results are recorded as invalid predictions and do not terminate the process.
+
+## 7. CPU, temperature and memory monitoring
+
+The formal runner requires root privileges only to temporarily set every discovered CPU frequency policy to performance; it records original governors and restores them in finally. It refuses to start if CPU 0-3 are unavailable, the performance governor is unavailable, or the five-second CPU 2 idle check exceeds 5% utilization. CPU 2 is never offlined or disabled.
+
+The lightweight controller is pinned to CPU 3, OCR workers to CPU 0, and the independent monitor to CPU 1. CPU 1 and CPU 3 are the benchmark support physical core; no ordinary background workload is intentionally placed there. CPU 2 is the SMT sibling of CPU 0 and is expected to remain idle. During each measured hot batch the monitor also samples CPU 2 utilization, package temperature, CPU 0 frequency and thermal-throttle counters. A measured CPU 2 mean utilization above 5% invalidates the run. CPU topology and actual readings are retained in environment and memory summaries.
+
+RSS is read from /proc/<pid>/status by a separate monitor process at 10ms intervals. Only initialization RSS, post-warmup RSS, five-round peak RSS, sample count and monitor CPU time are retained; the raw 10ms series is not archived. Temperature and frequency retain first/min/max/last summaries. Thermal-throttle counter deltas are reported; any counter increment during a measured batch invalidates the run. All CPU governor values are restored after the run; restoration failures make the run invalid and are explicitly reported.
+
+## 8. Accuracy analysis
+
+- Each engine reports correct/200, accuracy and 95% Wilson confidence interval.
+- tiny-CNN passes its accuracy gate at 180/200 or better. ddddOCR versions have no predeclared pass threshold; report their actual results.
+- Three paired comparisons use exact McNemar tests: tiny-CNN vs each ddddOCR version, and ddddOCR 1.4.11 vs 1.6.1.
+- Report accuracy difference in percentage points, discordant correctness counts, raw p-values and Holm-adjusted p-values. Family-wise error rate is 5%.
+- Five rounds are not treated as 1,000 independent accuracy observations. Only round one is used for the formal accuracy comparison.
+
+## 9. Performance and memory analysis
+
+Report cold-start duration and first-inference duration separately. For hot inference, report Mean Latency as the primary metric, P50 and P95 as secondary metrics, and serial summed latency/Images per Second as supporting descriptive metrics.
+
+Each engine/image has five paired latency measurements. Paired cluster Bootstrap resamples 200 images and keeps all five measurements for each selected image, with 10,000 iterations and 95% percentile intervals. Three pairwise Mean Latency comparisons use Holm correction at 5% family-wise error. P50/P95 intervals are reported as secondary evidence and do not override the Mean Latency conclusion.
+
+RSS includes only the OCR worker process, including its Python, Pillow, ONNX Runtime and model memory. The parent process, monitor process, other processes and filesystem cache are excluded. Units are MiB (1024² bytes).
+
+## 10. Output and archival format
+
+| File | Format | Purpose |
+|---|---|---|
+| execution-plan.json | JSON | seed and complete randomized execution plan |
+| cold-start.csv | CSV | ten process cold starts and first inference per engine |
+| run-events.jsonl | JSONL | process start/READY/shutdown, warmup, measured batches, CPU changes and failures |
+| predictions.csv | CSV | first-round frozen per-image predictions, no labels |
+| latency.csv | CSV | per-image latency for five rounds |
+| environment.json | JSON | platform, governor, frequency, temperature, thermal counters and restoration evidence |
+| memory.json | JSON | initialization, post-warmup and peak RSS summaries |
+| environment-locks/*.json | JSON | resolved package versions, pip freeze, hashes for every resolved wheel and smoke evidence |
+| statistics.json | JSON | accuracy, confidence intervals and paired statistical analysis |
+| errors.csv | CSV | per-engine error samples, generated only by the evaluator |
+| sha256-manifest.json | JSON | file sizes and SHA-256 values |
+| report.md | Markdown | human-readable final results and limitations |
+
+The run directory is under results/p4-benchmark/ so it is not excluded by the existing outputs/ ignore rule. Final verified run evidence is committed to Git. Virtual environments, wheel files, third-party model files and raw 10ms monitoring series are not committed.
+
+## 11. Commands
+
+From the repository root on the dedicated physical host:
+
+    python3.11 tools/bootstrap_benchmark_envs.py
+    python3.11 tools/benchmark_preflight.py
+    sudo -E python3.11 tools/run_benchmark.py
+    python3.11 tools/evaluate_benchmark.py results/p4-benchmark/<run-directory>
+
+The preflight is read-only. The formal runner requires sudo for governor changes and restores the prior governor values even on failure. The evaluator must only be run after a completed run and verifies the frozen predictions hash before opening labels.
+
+## 12. Interpretation and limitations
+
+This is a benchmark on one specified physical machine, not a general hardware ranking. The public Test set is fixed and public, not a confidential blind set. ddddOCR's original defaults are retained except for the disclosed ONNX Runtime thread cap. Do not infer broad production performance from this single host or dataset. Failed runs and partial evidence must be retained; a corrected run is a new complete run, never a silent continuation.

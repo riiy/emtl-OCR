@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from benchmark.plan import ENGINES, build_plan, load_test_ids, write_plan
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL_DIR = ROOT / "models" / "tiny-cnn"
+DEFAULT_ENV_ROOT = ROOT / "outputs" / "p4-benchmark" / "envs"
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_cpu_stat(cpu: int) -> tuple[int, int]:
+    fields = Path("/proc/stat").read_text().splitlines()
+    line = next((item for item in fields if item.startswith(f"cpu{cpu} ")), None)
+    if line is None:
+        raise RuntimeError(f"CPU {cpu} is not present in /proc/stat")
+    values = [int(x) for x in line.split()[1:]]
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    return sum(values), idle
+
+
+def cpu_utilization(cpu: int, seconds: float = 5.0) -> float:
+    total_a, idle_a = _read_cpu_stat(cpu)
+    time.sleep(seconds)
+    total_b, idle_b = _read_cpu_stat(cpu)
+    total_delta, idle_delta = total_b - total_a, idle_b - idle_a
+    return 100.0 * (total_delta - idle_delta) / total_delta if total_delta > 0 else 100.0
+
+
+def _thermal_counters() -> dict[str, int]:
+    result = {}
+    for path in Path("/sys/devices/system/cpu").glob("cpu[0-3]/thermal_throttle/*_throttle_count"):
+        try:
+            result[str(path)] = int(path.read_text().strip())
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def verify_host() -> dict[str, Any]:
+    if not hasattr(platform, "freedesktop_os_release"):
+        raise RuntimeError("Cannot identify the Ubuntu release")
+    release = platform.freedesktop_os_release()
+    if release.get("ID") != "ubuntu" or release.get("VERSION_ID") != "24.04":
+        raise RuntimeError(f"Expected Ubuntu 24.04, found {release.get('PRETTY_NAME', release)}")
+    if platform.machine() != "x86_64":
+        raise RuntimeError(f"Expected x86_64, found {platform.machine()}")
+    cpuinfo = Path("/proc/cpuinfo").read_text(errors="replace")
+    model = next((line.split(":", 1)[1].strip() for line in cpuinfo.splitlines() if line.startswith("model name")), "unknown")
+    if "i5-3210M" not in model:
+        raise RuntimeError(f"Expected Intel Core i5-3210M host, found {model}")
+    topology = {}
+    for cpu in range(4):
+        base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            topology[str(cpu)] = {
+                "core_id": (base / "core_id").read_text().strip(),
+                "thread_siblings_list": (base / "thread_siblings_list").read_text().strip(),
+            }
+        except OSError as exc:
+            raise RuntimeError(f"Cannot inspect CPU {cpu} topology: {exc}") from exc
+    siblings = {cpu: set(re.split(r"[, -]", topology[str(cpu)]["thread_siblings_list"])) for cpu in range(4)}
+    if siblings[0] != {"0", "2"} or siblings[2] != {"0", "2"} or siblings[1] != {"1", "3"} or siblings[3] != {"1", "3"}:
+        raise RuntimeError(f"CPU SMT topology differs from the approved 0/2 and 1/3 pairs: {topology}")
+    return {"ubuntu_release": release.get("PRETTY_NAME"), "architecture": platform.machine(),
+            "cpu_model": model, "cpu_topology": topology}
+
+
+def system_snapshot() -> dict[str, Any]:
+    governors = {}
+    frequencies = {}
+    for policy in sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*")):
+        try:
+            governors[str(policy)] = (policy / "scaling_governor").read_text().strip()
+        except OSError:
+            pass
+    for cpu in range(4):
+        path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+        try:
+            frequencies[str(cpu)] = int(path.read_text().strip())
+        except (OSError, ValueError):
+            frequencies[str(cpu)] = None
+    temperatures = {}
+    for zone in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+        try:
+            temperatures[str(zone)] = {
+                "type": (zone / "type").read_text().strip(),
+                "temp_millidegrees_c": int((zone / "temp").read_text().strip()),
+            }
+        except (OSError, ValueError):
+            continue
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "platform": platform.platform(),
+        "python": sys.version,
+        "cpu_count": os.cpu_count(),
+        "loadavg": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        "governors": governors,
+        "cpu_frequency_khz": frequencies,
+        "thermal_zones": temperatures,
+        "thermal_throttle_counters": _thermal_counters(),
+    }
+
+
+def _set_performance() -> dict[str, str]:
+    policies = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*"))
+    original = {}
+    for policy in policies:
+        governor = policy / "scaling_governor"
+        try:
+            original[str(governor)] = governor.read_text().strip()
+            available = (policy / "scaling_available_governors").read_text().split()
+            if "performance" not in available:
+                raise RuntimeError(f"performance governor unavailable for {policy}")
+        except OSError as exc:
+            raise RuntimeError(f"Cannot inspect CPU governor for {policy}: {exc}") from exc
+    if not original:
+        raise RuntimeError("No CPU frequency governor policies found")
+    changed = []
+    try:
+        for path in original:
+            Path(path).write_text("performance")
+            changed.append(path)
+    except OSError as exc:
+        for path in changed:
+            try:
+                Path(path).write_text(original[path])
+            except OSError:
+                pass
+        raise RuntimeError(f"Cannot set performance governor: {exc}") from exc
+    return original
+
+
+def _restore_governors(original: dict[str, str]) -> list[str]:
+    errors = []
+    for path, value in original.items():
+        try:
+            Path(path).write_text(value)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    return errors
+
+
+def _load_environment_locks(env_root: Path) -> dict[str, Any]:
+    lock_root = env_root.parent / "environment-locks"
+    current_python = sys.version.split()[0]
+    locks = {}
+    current_python_sha = sha256_file(Path(sys.executable).resolve())
+    for engine in ENGINES:
+        path = lock_root / f"{engine}.json"
+        try:
+            lock = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Missing or invalid environment lock for {engine}: {path}") from exc
+        if lock.get("status") != "SMOKE_PASS" or not lock.get("wheel_manifest_complete"):
+            raise RuntimeError(f"Environment lock for {engine} is not a complete smoke-passed wheel lock")
+        if lock.get("host_python_version") != current_python or not str(lock.get("venv_python_version", "")).startswith(current_python):
+            raise RuntimeError(f"{engine} does not use the same Python patch version as the benchmark controller")
+        if lock.get("host_python_sha256") != current_python_sha:
+            raise RuntimeError(f"{engine} was created from a different CPython binary")
+        packages = lock.get("packages", {})
+        if engine.startswith("ddddocr-"):
+            expected = engine.split("-")[-1]
+            if packages.get("ddddocr") != expected:
+                raise RuntimeError(f"Expected ddddocr {expected} environment, found {packages.get('ddddocr')}")
+            sessions = (lock.get("smoke_test", {}).get("engine_metadata") or {}).get("session_options", [])
+            if not sessions or any(x.get("intra_op_num_threads") != 1 or x.get("inter_op_num_threads") != 1 for x in sessions):
+                raise RuntimeError(f"{engine} smoke test did not prove ONNX Runtime single-thread settings")
+        else:
+            if packages.get("torch") is not None or packages.get("numpy") is not None:
+                raise RuntimeError("tiny-CNN environment must not install PyTorch or NumPy")
+        locks[engine] = lock
+    return locks
+
+
+def _check_dataset(dataset: Path) -> tuple[list[str], dict[str, Any]]:
+    manifest_path = dataset / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ids = load_test_ids(dataset)
+    missing = [image_id for image_id in ids if not (dataset / "images" / f"{image_id}.jpg").is_file()]
+    if missing:
+        raise RuntimeError(f"Missing {len(missing)} fixed Test images")
+    corrupt = [image_id for image_id in ids if sha256_file(dataset / "images" / f"{image_id}.jpg") != image_id]
+    if corrupt:
+        raise RuntimeError(f"SHA-256 filename mismatch for {len(corrupt)} fixed Test images")
+    return ids, {"manifest_sha256": sha256_file(manifest_path), "test_count": len(ids),
+                 "test_membership_sha256": manifest.get("test_membership_sha256")}
+
+
+def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path) -> tuple[subprocess.Popen, dict, int]:
+    python = env_root / engine / "bin" / "python"
+    if not python.is_file():
+        raise RuntimeError(f"Missing environment interpreter: {python}; run tools/bootstrap_benchmark_envs.py first")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT)
+    env["PYTHONUNBUFFERED"] = "1"
+    log = log_path.open("ab")
+    process_started_ns = time.perf_counter_ns()
+    process = subprocess.Popen(
+        [str(python), "-m", "benchmark.worker", "--engine", engine, "--model-dir", str(model_dir), "--cpu", "0"],
+        cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1,
+    )
+    process._benchmark_log = log
+    try:
+        return process, _wait_ready(process, 180), process_started_ns
+    except Exception:
+        process.kill()
+        process.wait(timeout=5)
+        log.close()
+        raise
+
+
+def _read_worker_line(process: subprocess.Popen, timeout: float = 1800.0) -> str:
+    import select
+    ready, _, _ = select.select([process.stdout], [], [], timeout)
+    if not ready:
+        raise TimeoutError(f"Engine worker produced no protocol response for {timeout:.0f} seconds")
+    return process.stdout.readline()
+
+
+def _wait_ready(process: subprocess.Popen, timeout: float) -> dict:
+    line = _read_worker_line(process, timeout)
+    if not line:
+        raise RuntimeError(f"Engine worker exited before READY (code={process.poll()})")
+    ready_received_ns = time.perf_counter_ns()
+    payload = json.loads(line)
+    if payload.get("type") != "ready":
+        raise RuntimeError(f"Engine startup failed: {payload}")
+    if payload.get("cpu_affinity") != [0]:
+        raise RuntimeError(f"OCR worker is not restricted to CPU 0: {payload.get('cpu_affinity')}")
+    payload["_ready_received_ns"] = ready_received_ns
+    return payload
+
+
+def _send_batch(process: subprocess.Popen, paths: list[Path], on_record=None) -> list[dict]:
+    if process.poll() is not None:
+        raise RuntimeError(f"Engine worker already exited (code={process.returncode})")
+    process.stdin.write(json.dumps({"cmd": "predict", "paths": [str(p) for p in paths]}) + "\n")
+    process.stdin.flush()
+    records = []
+    for _ in paths:
+        line = _read_worker_line(process)
+        if not line:
+            raise RuntimeError(f"Engine process crashed mid-batch after {len(records)}/{len(paths)} images")
+        payload = json.loads(line)
+        if payload.get("type") != "prediction":
+            raise RuntimeError(f"Unexpected worker response: {payload}")
+        records.append(payload)
+        if on_record:
+            on_record(payload)
+    completion = _read_worker_line(process)
+    if not completion:
+        raise RuntimeError("Engine process crashed before batch completion marker")
+    marker = json.loads(completion)
+    if marker.get("type") != "batch_complete" or marker.get("count") != len(paths):
+        raise RuntimeError(f"Invalid batch completion marker: {marker}")
+    return records
+
+
+def _stop_worker(process: subprocess.Popen) -> None:
+    try:
+        if process.poll() is None:
+            process.stdin.write('{"cmd":"shutdown"}\n')
+            process.stdin.flush()
+            process.wait(timeout=10)
+    except Exception:
+        process.kill()
+        process.wait(timeout=5)
+    finally:
+        if getattr(process, "_benchmark_log", None):
+            process._benchmark_log.close()
+
+
+def _start_monitor(pid: int, run_dir: Path) -> subprocess.Popen:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT)
+    return subprocess.Popen(
+        [sys.executable, "-m", "benchmark.monitor", "--pid", str(pid), "--cpu", "1", "--interval", "0.01"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def _stop_monitor(process: subprocess.Popen) -> dict:
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+    stdout, stderr = process.communicate(timeout=10)
+    if process.returncode != 0:
+        raise RuntimeError(f"RSS monitor failed: {stderr.strip()}")
+    result = json.loads(stdout.strip().splitlines()[-1])
+    if result.get("cpu_affinity") != [1]:
+        raise RuntimeError(f"RSS monitor is not restricted to CPU 1: {result.get('cpu_affinity')}")
+    return result
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _write_checksums(run_dir: Path) -> None:
+    records = {}
+    for path in sorted(run_dir.rglob("*")):
+        if path.is_file() and path.name != "sha256-manifest.json":
+            records[path.relative_to(run_dir).as_posix()] = {"bytes": path.stat().st_size, "sha256": sha256_file(path)}
+    _write_json(run_dir / "sha256-manifest.json", {"algorithm": "SHA-256", "files": records})
+
+
+def run_benchmark(args: argparse.Namespace) -> int:
+    if not sys.platform.startswith("linux") or not Path("/sys/devices/system/cpu").exists():
+        raise RuntimeError("Formal P4.2 Benchmark requires Linux with CPU sysfs and /proc")
+    host_identity = verify_host()
+    environment_locks = _load_environment_locks(args.env_root.resolve())
+    if os.geteuid() != 0:
+        raise RuntimeError("Run the formal Benchmark with sudo so CPU governors can be changed and restored")
+    if (os.cpu_count() or 0) < 4:
+        raise RuntimeError("The approved CPU 0-3 topology is unavailable")
+    original_affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    dataset = args.dataset.resolve()
+    ids, dataset_info = _check_dataset(dataset)
+    plan = build_plan(dataset, args.seed)
+    run_dir = args.output_dir.resolve()
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise RuntimeError(f"Output directory is not empty: {run_dir}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "logs").mkdir(exist_ok=True)
+    lock_destination = run_dir / "environment-locks"
+    lock_destination.mkdir(exist_ok=True)
+    for engine in ENGINES:
+        shutil.copy2(args.env_root.resolve().parent / "environment-locks" / f"{engine}.json",
+                     lock_destination / f"{engine}.json")
+    plan_sha = write_plan(run_dir / "execution-plan.json", plan)
+    _write_json(run_dir / "run-metadata.json", {
+        "status": "RUNNING", "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "seed": args.seed, "execution_plan_sha256": plan_sha, "dataset": dataset_info,
+        "host_identity": host_identity,
+        "environment_locks": {engine: {"host_python_version": environment_locks[engine]["host_python_version"],
+                                        "packages": environment_locks[engine]["packages"],
+                                        "wheel_manifest_complete": environment_locks[engine]["wheel_manifest_complete"]}
+                              for engine in ENGINES},
+        "labels_accessed_by_prediction_runner": False,
+    })
+
+    original_governors = {}
+    workers: dict[str, subprocess.Popen] = {}
+    failures = []
+    event_stream = (run_dir / "run-events.jsonl").open("w", encoding="utf-8")
+
+    def record_event(name: str, **fields: Any) -> None:
+        event_stream.write(json.dumps({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                                       "event": name, **fields}, sort_keys=True, ensure_ascii=False) + "\n")
+        event_stream.flush()
+
+    memory = {engine: {"initialization_rss_mib": None, "post_warmup_rss_mib": None,
+                       "peak_rss_mib": 0.0, "samples": 0, "monitor_cpu_seconds": 0.0,
+                       "temperature_millicelsius": {"min": None, "max": None, "first": None, "last": None},
+                       "cpu0_frequency_khz": {"min": None, "max": None, "first": None, "last": None},
+                       "cpu2_utilization_percent_max": 0.0, "cpu2_utilization_percent_means": [],
+                       "cpu_load_percent": {str(cpu): {"mean_values": [], "max": 0.0} for cpu in range(4)},
+                       "thermal_throttle_counter_delta": {}}
+              for engine in ENGINES}
+    engine_metadata = {}
+    cold_rows = []
+    latency_path = run_dir / "latency.csv"
+    prediction_path = run_dir / "predictions.csv"
+    latency_file = latency_path.open("w", newline="", encoding="utf-8")
+    prediction_file = prediction_path.open("w", newline="", encoding="utf-8")
+    all_prediction_file = (run_dir / "predictions-all-rounds.csv").open("w", newline="", encoding="utf-8")
+    latency_writer = csv.DictWriter(latency_file, fieldnames=["engine", "round", "image_id", "latency_ns", "error"])
+    prediction_writer = csv.DictWriter(prediction_file, fieldnames=["engine", "image_id", "prediction", "raw_prediction", "error"])
+    all_prediction_writer = csv.DictWriter(all_prediction_file, fieldnames=["engine", "round", "image_id", "prediction", "raw_prediction", "error"])
+    latency_writer.writeheader()
+    prediction_writer.writeheader()
+    all_prediction_writer.writeheader()
+    try:
+        if hasattr(os, "sched_setaffinity"):
+            os.sched_setaffinity(0, {3})  # lightweight controller only; OCR and RSS have dedicated CPUs
+        before = system_snapshot()
+        idle_util = cpu_utilization(2, seconds=5.0)
+        record_event("preflight_complete", cpu2_idle_utilization_percent=idle_util, host_identity=host_identity)
+        if idle_util > 5.0:
+            raise RuntimeError(f"CPU 2 idle check failed: measured utilization {idle_util:.2f}% exceeds 5%")
+        original_governors = _set_performance()
+        performance_snapshot = system_snapshot()
+        record_event("cpu_governors_set", governor="performance", original=original_governors)
+        image_path = lambda image_id: dataset / "images" / f"{image_id}.jpg"
+
+        # Ten randomized cold-start blocks, each containing all three engines.
+        for block in plan["cold_start_blocks"]:
+            for order_index, engine in enumerate(block["engine_order"], start=1):
+                log_path = run_dir / "logs" / f"cold-{block['block']:02d}-{engine}.log"
+                process = None
+                record_event("cold_worker_start", engine=engine, block=block["block"], order_index=order_index, image_id=block["image_id"])
+                try:
+                    process, ready, process_started_ns = _worker_start(engine, args.env_root.resolve(), args.model_dir.resolve(), log_path)
+                    cold_ns = ready["_ready_received_ns"] - process_started_ns
+                    record_event("cold_worker_ready", engine=engine, block=block["block"], pid=process.pid,
+                                 cold_start_ns=cold_ns, metadata=ready["metadata"])
+                    first = _send_batch(process, [image_path(block["image_id"])])[0]
+                    record_event("cold_first_inference_complete", engine=engine, block=block["block"],
+                                 image_id=block["image_id"], latency_ns=first["latency_ns"], error=first["error"])
+                    cold_rows.append({"engine": engine, "block": block["block"], "order_index": order_index,
+                                      "image_id": block["image_id"], "cold_start_ns": cold_ns,
+                                      "first_inference_ns": first["latency_ns"], "first_inference_error": first["error"],
+                                      "ready_metadata": ready["metadata"]})
+                    _stop_worker(process)
+                    record_event("cold_worker_shutdown", engine=engine, block=block["block"])
+                except Exception as exc:
+                    failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(), "stage": "cold_start",
+                                     "engine": engine, "block": block["block"], "image_id": block["image_id"],
+                                     "completed_images": 0, "expected_images": 1,
+                                     "error": f"{type(exc).__name__}: {exc}"})
+                    record_event("cold_start_failure", engine=engine, block=block["block"], error=f"{type(exc).__name__}: {exc}")
+                    if process is not None:
+                        _stop_worker(process)
+                    raise
+                finally:
+                    with (run_dir / "cold-start.csv").open("w", newline="", encoding="utf-8") as cold_stream:
+                        writer = csv.DictWriter(cold_stream, fieldnames=["engine", "block", "order_index", "image_id", "cold_start_ns", "first_inference_ns", "first_inference_error", "ready_metadata"])
+                        writer.writeheader()
+                        for row in cold_rows:
+                            writer.writerow({**row, "ready_metadata": json.dumps(row["ready_metadata"], sort_keys=True)})
+
+        # Keep one initialized process per engine alive across warmup and all five rounds.
+        for engine in ENGINES:
+            process, ready, _ = _worker_start(engine, args.env_root.resolve(), args.model_dir.resolve(),
+                                               run_dir / "logs" / f"hot-{engine}.log")
+            workers[engine] = process
+            engine_metadata[engine] = ready["metadata"]
+            record_event("hot_worker_ready", engine=engine, pid=process.pid, metadata=ready["metadata"])
+            memory[engine]["initialization_rss_mib"] = _rss_mib(process.pid)
+            if memory[engine]["initialization_rss_mib"] is None:
+                raise RuntimeError(f"Cannot read initialization RSS for {engine}")
+
+        warmup_paths = [image_path(image_id) for image_id in plan["warmup_image_order"]]
+        for engine in ENGINES:
+            record_event("warmup_started", engine=engine, images=200)
+            _send_batch(workers[engine], warmup_paths)
+            memory[engine]["post_warmup_rss_mib"] = _rss_mib(workers[engine].pid)
+            record_event("warmup_completed", engine=engine, images=200,
+                         post_warmup_rss_mib=memory[engine]["post_warmup_rss_mib"])
+            if memory[engine]["post_warmup_rss_mib"] is None:
+                raise RuntimeError(f"Cannot read post-warmup RSS for {engine}")
+
+        # Five randomized hot rounds. Each image's five timings remain paired by image ID.
+        for round_info in plan["hot_rounds"]:
+            for engine in round_info["engine_order"]:
+                process = workers[engine]
+                monitor = _start_monitor(process.pid, run_dir)
+                paths = [image_path(image_id) for image_id in round_info["image_order"]]
+                record_event("hot_batch_started", engine=engine, round=round_info["round"], images=len(paths), pid=process.pid)
+
+                persisted = {"count": 0}
+
+                def persist_record(record):
+                    persisted["count"] += 1
+                    latency_writer.writerow({"engine": engine, "round": round_info["round"],
+                                             "image_id": record["image_id"], "latency_ns": record["latency_ns"],
+                                             "error": record["error"] or ""})
+                    all_prediction_writer.writerow({"engine": engine, "round": round_info["round"],
+                                                    "image_id": record["image_id"], "prediction": record["prediction"],
+                                                    "raw_prediction": record["raw_prediction"], "error": record["error"] or ""})
+                    if round_info["round"] == 1:
+                        prediction_writer.writerow({"engine": engine, "image_id": record["image_id"],
+                                                    "prediction": record["prediction"],
+                                                    "raw_prediction": record["raw_prediction"],
+                                                    "error": record["error"] or ""})
+                    latency_file.flush()
+                    prediction_file.flush()
+                    all_prediction_file.flush()
+
+                try:
+                    try:
+                        _send_batch(process, paths, on_record=persist_record)
+                    except Exception as exc:
+                        failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                                         "stage": "hot_round", "engine": engine, "round": round_info["round"],
+                                         "completed_images": persisted["count"], "expected_images": 200,
+                                         "error": f"{type(exc).__name__}: {exc}"})
+                        raise
+                finally:
+                    monitor_result = _stop_monitor(monitor)
+                    if monitor_result.get("rss_peak_mib") is not None:
+                        memory[engine]["peak_rss_mib"] = max(memory[engine]["peak_rss_mib"], monitor_result["rss_peak_mib"])
+                    memory[engine]["samples"] += monitor_result.get("sample_count", 0)
+                    memory[engine]["monitor_cpu_seconds"] += monitor_result.get("monitor_cpu_seconds", 0.0)
+                    temp = monitor_result.get("temperature_millicelsius")
+                    freq = monitor_result.get("cpu0_frequency_khz")
+                    for source, target in ((temp, memory[engine]["temperature_millicelsius"]), (freq, memory[engine]["cpu0_frequency_khz"])):
+                        if source:
+                            target["first"] = target["first"] if target["first"] is not None else source["first"]
+                            target["last"] = source["last"]
+                            target["min"] = source["min"] if target["min"] is None else min(target["min"], source["min"])
+                            target["max"] = source["max"] if target["max"] is None else max(target["max"], source["max"])
+                    if monitor_result.get("sample_count", 0) <= 0 or monitor_result.get("rss_peak_mib") is None:
+                        raise RuntimeError("RSS monitor produced no usable samples")
+                    cpu_load = monitor_result.get("cpu_utilization_percent", {})
+                    if "2" not in cpu_load:
+                        raise RuntimeError("CPU 2 utilization could not be sampled")
+                    for cpu, usage in cpu_load.items():
+                        memory[engine]["cpu_load_percent"][cpu]["mean_values"].append(usage["mean"])
+                        memory[engine]["cpu_load_percent"][cpu]["max"] = max(memory[engine]["cpu_load_percent"][cpu]["max"], usage["max"])
+                    cpu2 = cpu_load.get("2")
+                    if cpu2:
+                        memory[engine]["cpu2_utilization_percent_max"] = max(memory[engine]["cpu2_utilization_percent_max"], cpu2["max"])
+                        memory[engine]["cpu2_utilization_percent_means"].append(cpu2["mean"])
+                        if cpu2["mean"] > 5.0:
+                            raise RuntimeError(f"CPU 2 idle check failed during hot run: mean utilization {cpu2['mean']:.2f}% exceeds 5%")
+                    for key, value in monitor_result.get("thermal_throttle_counter_delta", {}).items():
+                        memory[engine]["thermal_throttle_counter_delta"][key] = memory[engine]["thermal_throttle_counter_delta"].get(key, 0) + value
+                        if value > 0:
+                            raise RuntimeError(f"Thermal throttling counter increased during hot run: {key} +{value}")
+                    _write_json(run_dir / "memory.json", memory)
+                    record_event("hot_batch_completed", engine=engine, round=round_info["round"],
+                                 images=persisted["count"], monitor=monitor_result)
+        status = "COMPLETED"
+        record_event("benchmark_predictions_completed")
+    except Exception as exc:
+        failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(), "stage": "benchmark",
+                         "error": f"{type(exc).__name__}: {exc}"})
+        record_event("benchmark_failure", error=f"{type(exc).__name__}: {exc}")
+        status = "FAILED"
+    finally:
+        for engine, process in workers.items():
+            try:
+                _stop_worker(process)
+                record_event("hot_worker_shutdown", engine=engine)
+            except Exception as exc:
+                failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(), "stage": "worker_shutdown",
+                                 "engine": engine, "error": f"{type(exc).__name__}: {exc}"})
+                record_event("worker_shutdown_failure", engine=engine, error=f"{type(exc).__name__}: {exc}")
+        latency_file.close()
+        prediction_file.close()
+        all_prediction_file.close()
+        try:
+            restore_errors = _restore_governors(original_governors) if original_governors else []
+        except Exception as exc:
+            restore_errors = [f"governor restoration exception: {type(exc).__name__}: {exc}"]
+        try:
+            after = system_snapshot()
+        except Exception as exc:
+            after = {"snapshot_error": f"{type(exc).__name__}: {exc}"}
+        record_event("cpu_governors_restored", errors=restore_errors)
+        if original_affinity is not None:
+            try:
+                os.sched_setaffinity(0, original_affinity)
+                record_event("controller_affinity_restored", affinity=sorted(original_affinity))
+            except OSError as exc:
+                restore_errors.append(f"controller CPU affinity: {exc}")
+        if failures:
+            status = "FAILED"
+        _write_json(run_dir / "environment.json", {
+            "host_identity": host_identity,
+            "before": before if "before" in locals() else None,
+            "performance_governor": performance_snapshot if "performance_snapshot" in locals() else None,
+            "after_restore": after,
+            "cpu2_idle_utilization_percent_before_run": idle_util if "idle_util" in locals() else None,
+            "cpu2_idle_threshold_percent": 5.0,
+            "governor_restore_errors": restore_errors,
+            "engine_metadata": engine_metadata,
+        })
+        _write_json(run_dir / "memory.json", memory)
+        _write_json(run_dir / "failures.json", {"failures": failures})
+        event_stream.close()
+        metadata = json.loads((run_dir / "run-metadata.json").read_text(encoding="utf-8"))
+        if restore_errors:
+            status = "FAILED"
+        metadata.update({"status": status, "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+                         "governor_restore_errors": restore_errors})
+        _write_json(run_dir / "run-metadata.json", metadata)
+        _write_checksums(run_dir)
+    if restore_errors:
+        raise RuntimeError("Benchmark ended but CPU governor restoration failed: " + "; ".join(restore_errors))
+    if status != "COMPLETED":
+        raise RuntimeError(f"Benchmark failed; partial evidence preserved at {run_dir}")
+    return 0
+
+
+def _rss_mib(pid: int) -> float | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run the P4.2 three-engine Benchmark on the approved Ubuntu physical host.")
+    parser.add_argument("--dataset", type=Path, default=ROOT / "datasets")
+    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    parser.add_argument("--env-root", type=Path, default=DEFAULT_ENV_ROOT)
+    parser.add_argument("--seed", type=int, default=20261201)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "p4-benchmark" / ("run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
+    args = parser.parse_args()
+    return run_benchmark(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
