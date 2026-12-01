@@ -25,7 +25,7 @@ def build_plan(dataset_dir: Path, seed: int = 20261201) -> dict[str, Any]:
         cold_blocks.append({
             "block": block + 1,
             "engine_order": rng.sample(list(ENGINES), len(ENGINES)),
-            "image_id": rng.choice(ids),
+            "image_id": ids[0],
         })
     hot_rounds = []
     for round_number in range(1, 6):

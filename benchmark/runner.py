@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmark.plan import ENGINES, build_plan, load_test_ids, write_plan
+from benchmark.environment import CPU2_LIMIT, TEMPERATURE_LIMIT, assert_no_throttle, throttle_counters, wait_for_stability, package_temperature
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_DIR = ROOT / "models" / "tiny-cnn"
@@ -143,6 +144,8 @@ def _set_performance() -> dict[str, str]:
         for path in original:
             Path(path).write_text("performance")
             changed.append(path)
+            if Path(path).read_text().strip() != "performance":
+                raise OSError(f"Governor readback failed: {path}")
     except OSError as exc:
         for path in changed:
             try:
@@ -158,6 +161,8 @@ def _restore_governors(original: dict[str, str]) -> list[str]:
     for path, value in original.items():
         try:
             Path(path).write_text(value)
+            if Path(path).read_text().strip() != value:
+                raise OSError("Governor restore readback mismatch")
         except OSError as exc:
             errors.append(f"{path}: {exc}")
     return errors
@@ -440,18 +445,26 @@ def run_benchmark(args: argparse.Namespace) -> int:
         if hasattr(os, "sched_setaffinity"):
             os.sched_setaffinity(0, {3})  # lightweight controller only; OCR and RSS have dedicated CPUs
         before = system_snapshot()
-        idle_util = cpu_utilization(2, seconds=5.0)
-        record_event("preflight_complete", cpu2_idle_utilization_percent=idle_util, host_identity=host_identity)
-        if idle_util > 5.0:
-            raise RuntimeError(f"CPU 2 idle check failed: measured utilization {idle_util:.2f}% exceeds 5%")
+        throttle_baseline = throttle_counters()
         original_governors = _set_performance()
         performance_snapshot = system_snapshot()
         record_event("cpu_governors_set", governor="performance", original=original_governors)
+        stability = wait_for_stability(throttle_baseline)
+        idle_util = stability["cpu_utilization_percent"]["2"]
+        record_event("preflight_complete", stability=stability, host_identity=host_identity)
         image_path = lambda image_id: dataset / "images" / f"{image_id}.jpg"
+
+        def check_phase():
+            assert_no_throttle(throttle_baseline, throttle_counters())
+            if package_temperature() > TEMPERATURE_LIMIT:
+                raise RuntimeError("Package temperature exceeds 80 C")
+            if any(Path(path).read_text().strip() != "performance" for path in original_governors):
+                raise RuntimeError("CPU governor changed during benchmark")
 
         # Ten randomized cold-start blocks, each containing all three engines.
         for block in plan["cold_start_blocks"]:
             for order_index, engine in enumerate(block["engine_order"], start=1):
+                check_phase()
                 log_path = run_dir / "logs" / f"cold-{block['block']:02d}-{engine}.log"
                 process = None
                 record_event("cold_worker_start", engine=engine, block=block["block"], order_index=order_index, image_id=block["image_id"])
@@ -498,8 +511,14 @@ def run_benchmark(args: argparse.Namespace) -> int:
 
         warmup_paths = [image_path(image_id) for image_id in plan["warmup_image_order"]]
         for engine in ENGINES:
+            check_phase()
             record_event("warmup_started", engine=engine, images=200)
-            _send_batch(workers[engine], warmup_paths)
+            warmup_errors = []
+            def record_warmup_error(record):
+                if record["error"]:
+                    warmup_errors.append({"image_id": record["image_id"], "error": record["error"]})
+            _send_batch(workers[engine], warmup_paths, on_record=record_warmup_error)
+            record_event("warmup_errors", engine=engine, errors=warmup_errors)
             memory[engine]["post_warmup_rss_mib"] = _rss_mib(workers[engine].pid)
             record_event("warmup_completed", engine=engine, images=200,
                          post_warmup_rss_mib=memory[engine]["post_warmup_rss_mib"])
@@ -509,6 +528,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         # Five randomized hot rounds. Each image's five timings remain paired by image ID.
         for round_info in plan["hot_rounds"]:
             for engine in round_info["engine_order"]:
+                check_phase()
                 process = workers[engine]
                 monitor = _start_monitor(process.pid, run_dir)
                 paths = [image_path(image_id) for image_id in round_info["image_order"]]
@@ -556,6 +576,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
                             target["last"] = source["last"]
                             target["min"] = source["min"] if target["min"] is None else min(target["min"], source["min"])
                             target["max"] = source["max"] if target["max"] is None else max(target["max"], source["max"])
+                    record_event("hot_batch_monitor_summary", engine=engine, round=round_info["round"], monitor=monitor_result)
+                    if temp is None or temp["max"] > TEMPERATURE_LIMIT:
+                        raise RuntimeError("Missing package temperature or temperature exceeds 80 C")
                     if monitor_result.get("sample_count", 0) <= 0 or monitor_result.get("rss_peak_mib") is None:
                         raise RuntimeError("RSS monitor produced no usable samples")
                     cpu_load = monitor_result.get("cpu_utilization_percent", {})
@@ -568,8 +591,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     if cpu2:
                         memory[engine]["cpu2_utilization_percent_max"] = max(memory[engine]["cpu2_utilization_percent_max"], cpu2["max"])
                         memory[engine]["cpu2_utilization_percent_means"].append(cpu2["mean"])
-                        if cpu2["mean"] > 5.0:
-                            raise RuntimeError(f"CPU 2 idle check failed during hot run: mean utilization {cpu2['mean']:.2f}% exceeds 5%")
+                        if monitor_result["elapsed_seconds"] >= 60 and cpu2["mean"] > CPU2_LIMIT:
+                            raise RuntimeError(f"CPU 2 idle check failed during hot run: mean utilization {cpu2['mean']:.2f}% exceeds 1%")
                     for key, value in monitor_result.get("thermal_throttle_counter_delta", {}).items():
                         memory[engine]["thermal_throttle_counter_delta"][key] = memory[engine]["thermal_throttle_counter_delta"].get(key, 0) + value
                         if value > 0:
@@ -577,9 +600,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
                     _write_json(run_dir / "memory.json", memory)
                     record_event("hot_batch_completed", engine=engine, round=round_info["round"],
                                  images=persisted["count"], monitor=monitor_result)
+        check_phase()
         status = "COMPLETED"
         record_event("benchmark_predictions_completed")
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         failures.append({"timestamp_utc": datetime.now(timezone.utc).isoformat(), "stage": "benchmark",
                          "error": f"{type(exc).__name__}: {exc}"})
         record_event("benchmark_failure", error=f"{type(exc).__name__}: {exc}")
@@ -619,7 +643,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "performance_governor": performance_snapshot if "performance_snapshot" in locals() else None,
             "after_restore": after,
             "cpu2_idle_utilization_percent_before_run": idle_util if "idle_util" in locals() else None,
-            "cpu2_idle_threshold_percent": 5.0,
+            "cpu2_idle_threshold_percent": CPU2_LIMIT,
+            "stability": stability if "stability" in locals() else None,
             "governor_restore_errors": restore_errors,
             "engine_metadata": engine_metadata,
         })
@@ -652,6 +677,26 @@ def _rss_mib(pid: int) -> float | None:
     return None
 
 
+def check_environment_only() -> int:
+    verify_host()
+    if os.geteuid() != 0:
+        raise RuntimeError("Use sudo for temporary governor changes")
+    original_affinity = os.sched_getaffinity(0)
+    governors = {}
+    try:
+        os.sched_setaffinity(0, {3})
+        baseline = throttle_counters()
+        governors = _set_performance()
+        summary = wait_for_stability(baseline)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    finally:
+        errors = _restore_governors(governors)
+        os.sched_setaffinity(0, original_affinity)
+        if errors:
+            raise RuntimeError(f"Governor restoration failed: {errors}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the P4.2 three-engine Benchmark on the approved Ubuntu physical host.")
     parser.add_argument("--dataset", type=Path, default=ROOT / "datasets")
@@ -659,7 +704,10 @@ def main() -> int:
     parser.add_argument("--env-root", type=Path, default=DEFAULT_ENV_ROOT)
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "p4-benchmark" / ("run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
+    parser.add_argument("--environment-only", action="store_true", help="Check physical host stability and restore governors; no dataset inference")
     args = parser.parse_args()
+    if args.environment_only:
+        return check_environment_only()
     return run_benchmark(args)
 
 

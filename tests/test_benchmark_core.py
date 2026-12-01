@@ -11,6 +11,8 @@ from benchmark.plan import ENGINES, build_plan, write_plan
 from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, wilson_interval, bootstrap_latency
 from benchmark.engines import make_single_thread_session_factory
 from benchmark.runner import WorkerLineReader, _send_batch
+from benchmark.worker import normalize_prediction
+from benchmark.environment import summarize_window, assert_no_throttle
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,6 +27,7 @@ class BenchmarkPlanTests(unittest.TestCase):
         self.assertEqual(len(first["hot_rounds"]), 5)
         for block in first["cold_start_blocks"]:
             self.assertEqual(set(block["engine_order"]), set(ENGINES))
+        self.assertEqual(len({block["image_id"] for block in first["cold_start_blocks"]}), 1)
         for round_info in first["hot_rounds"]:
             self.assertEqual(set(round_info["engine_order"]), set(ENGINES))
             self.assertEqual(len(round_info["image_order"]), 200)
@@ -145,6 +148,27 @@ class BenchmarkProtocolTests(unittest.TestCase):
         os.close(write_fd)
         with os.fdopen(read_fd, "rb") as stream:
             self.assertEqual(WorkerLineReader(stream).read_line(1), "")
+
+class BenchmarkContractTests(unittest.TestCase):
+    def test_normalization_preserves_zero_and_rejects_non_string(self):
+        self.assertEqual(normalize_prediction(" 0123\n"), ("0123", " 0123\n", None))
+        self.assertEqual(normalize_prediction(1234)[2], "invalid_prediction_type")
+        self.assertEqual(normalize_prediction("１２３４")[2], "invalid_prediction_format")
+
+    def test_stability_windows_and_limits(self):
+        def samples(load, final_temp=66000, end=120):
+            return [(t, {cpu: (100*t, (100-load if cpu == 2 else 100)*t)
+                         for cpu in range(4)}, final_temp if t == end else 66000)
+                    for t in range(end+1)]
+        self.assertTrue(summarize_window(samples(1))["ready"])
+        self.assertFalse(summarize_window(samples(2))["ready"])
+        self.assertFalse(summarize_window(samples(0, 69000))["ready"])
+        self.assertFalse(summarize_window(samples(0, end=119))["ready"])
+
+    def test_throttle_change_is_rejected(self):
+        assert_no_throttle({"counter": 0}, {"counter": 0})
+        with self.assertRaisesRegex(RuntimeError, "throttle"):
+            assert_no_throttle({"counter": 0}, {"counter": 1})
 
 
 if __name__ == "__main__":

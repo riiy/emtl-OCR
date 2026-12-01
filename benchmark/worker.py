@@ -17,6 +17,15 @@ def emit(value: dict) -> None:
     sys.stdout.flush()
 
 
+def normalize_prediction(raw: object) -> tuple[str, str, str | None]:
+    if not isinstance(raw, str):
+        return "", repr(raw), "invalid_prediction_type"
+    normalized = raw.strip()
+    if re.fullmatch(r"[0-9]{4}", normalized):
+        return normalized, raw, None
+    return "", raw, "invalid_prediction_format"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", required=True)
@@ -49,25 +58,25 @@ def main() -> int:
                 raise ValueError("paths must be a list")
             for raw_path in paths:
                 path = Path(raw_path)
-                started = time.perf_counter_ns()
-                try:
-                    with contextlib.redirect_stdout(sys.stderr):
-                        raw = engine.predict(path)
-                    elapsed = time.perf_counter_ns() - started
-                    text = raw if isinstance(raw, str) else str(raw)
-                    valid = re.fullmatch(r"[0-9]{4}", text) is not None
-                    emit({
-                        "type": "prediction", "image_id": path.stem,
-                        "prediction": text if valid else "", "raw_prediction": text,
-                        "latency_ns": elapsed, "error": None if valid else "invalid_prediction_format",
-                    })
-                except Exception as exc:
-                    elapsed = time.perf_counter_ns() - started
-                    emit({
-                        "type": "prediction", "image_id": path.stem,
-                        "prediction": "", "raw_prediction": "", "latency_ns": elapsed,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    })
+                # Read the original image bytes outside the inference timer.
+                # A failed input read is an infrastructure failure.
+                data = path.read_bytes()
+                with contextlib.redirect_stdout(sys.stderr):
+                    started = time.perf_counter_ns()
+                    try:
+                        raw = engine.predict_bytes(data)
+                    except Exception as exc:
+                        elapsed = time.perf_counter_ns() - started
+                        prediction, original = "", ""
+                        error = f"{type(exc).__name__}: {exc}"
+                    else:
+                        elapsed = time.perf_counter_ns() - started
+                        prediction, original, error = normalize_prediction(raw)
+                emit({
+                    "type": "prediction", "image_id": path.stem,
+                    "prediction": prediction, "raw_prediction": original,
+                    "latency_ns": elapsed, "error": error,
+                })
             emit({"type": "batch_complete", "count": len(paths)})
         except Exception as exc:
             emit({"type": "command_error", "error": f"{type(exc).__name__}: {exc}"})

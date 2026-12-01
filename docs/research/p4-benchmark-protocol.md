@@ -32,20 +32,20 @@ The first hot round is the formal accuracy result. Its 200 predictions are writt
 
 ## 5. Deterministic execution plan
 
-benchmark.plan uses Python's random.Random(seed) and generates the complete plan before any inference. The default seed is 20261201. It records ten cold-start blocks, randomized engine order, each block's first-inference image, one common 200-image warmup order, and five hot rounds. Every hot round has one image order shared by all three engines and a randomized engine order. The JSON plan is hashed with SHA-256 and stored before execution.
+benchmark.plan uses Python's random.Random(seed) and generates the complete plan before any inference. The default seed is 20261201. It records ten cold-start blocks, randomized engine order, the same first Test image (manifest order) in every cold block, one common 200-image warmup order, and five hot rounds. Every hot round has one image order shared by all three engines and a randomized engine order. The JSON plan is hashed with SHA-256 and stored before execution.
 
 ## 6. Process lifecycle and timing boundaries
 
 - Cold start: ten independent processes per engine. Parent perf_counter_ns() begins immediately before process creation and stops when the worker emits READY after imports and model initialization. The first inference after READY is timed separately. Cold-start order is randomized in ten blocks.
 - Hot phase: one fresh process per engine is initialized and kept alive for the full hot phase. Each engine processes one full 200-image warmup round. Five measured rounds follow in randomized engine order. Every image has one latency per round.
 - Worker prediction messages are streamed one image at a time to the parent. If a process exits mid-batch, already received records remain on disk, the run is marked failed, and the runner does not restart or resume the incomplete run.
-- Per-image inference exceptions or malformed non-four-digit results are recorded as invalid predictions and do not terminate the process.
+- Image bytes are read before timing; decoding, preprocessing and inference are timed, but disk reads, normalization and result serialization are not. Only string outputs are accepted, stripped at the edges and checked against four ASCII digits. Per-image inference exceptions or invalid results count as errors; input read failures invalidate the run.
 
 ## 7. CPU, temperature and memory monitoring
 
-The formal runner requires root privileges only to temporarily set every discovered CPU frequency policy to performance; it records original governors and restores them in finally. It refuses to start if CPU 0-3 are unavailable, the performance governor is unavailable, or the five-second CPU 2 idle check exceeds 5% utilization. CPU 2 is never offlined or disabled.
+The formal runner requires root privileges only to temporarily set every discovered CPU frequency policy to performance; it records original governors and restores them in finally. It refuses to start if CPU 0-3 are unavailable, the performance governor is unavailable, or the environment cannot meet a 120-second temperature stability window (maximum 80 C, span at most 2 C) and a 60-second CPU idle window (CPU 2 at most 1%, each other CPU at most 10%) within 600 seconds after switching governors. CPU 2 is never offlined or disabled.
 
-The lightweight controller is pinned to CPU 3, OCR workers to CPU 0, and the independent monitor to CPU 1. CPU 1 and CPU 3 are the benchmark support physical core; no ordinary background workload is intentionally placed there. CPU 2 is the SMT sibling of CPU 0 and is expected to remain idle. During each measured hot batch the monitor also samples CPU 2 utilization, package temperature, CPU 0 frequency and thermal-throttle counters. A measured CPU 2 mean utilization above 5% invalidates the run. CPU topology and actual readings are retained in environment and memory summaries.
+The lightweight controller is pinned to CPU 3, OCR workers to CPU 0, and the independent monitor to CPU 1. CPU 1 and CPU 3 are the benchmark support physical core; no ordinary background workload is intentionally placed there. CPU 2 is the SMT sibling of CPU 0 and is expected to remain idle. During each measured hot batch the monitor also samples CPU 2 utilization, package temperature, CPU 0 frequency and thermal-throttle counters. A measured CPU 2 mean utilization above 1% in a batch lasting at least 60 seconds invalidates the run. Shorter batches are reported without treating their mean as a 60-second window. Package temperature above 80 C and throttle-counter changes invalidate measured batches. Full continuous rolling-window enforcement across phases remains pending; do not start formal Test until the remaining protocol gaps have been reviewed. CPU topology and actual readings are retained in environment and memory summaries.
 
 RSS is read from /proc/<pid>/status by a separate monitor process at 10ms intervals. Only initialization RSS, post-warmup RSS, five-round peak RSS, sample count and monitor CPU time are retained; the raw 10ms series is not archived. Temperature and frequency retain first/min/max/last summaries. Thermal-throttle counter deltas are reported; any counter increment during a measured batch invalidates the run. All CPU governor values are restored after the run; restoration failures make the run invalid and are explicitly reported.
 
@@ -63,7 +63,7 @@ Report cold-start duration and first-inference duration separately. For hot infe
 
 Each engine/image has five paired latency measurements. Paired cluster Bootstrap resamples 200 images and keeps all five measurements for each selected image, with 10,000 iterations and 95% percentile intervals. Three pairwise Mean Latency comparisons use Holm correction at 5% family-wise error. P50/P95 intervals are reported as secondary evidence and do not override the Mean Latency conclusion.
 
-RSS includes only the OCR worker process, including its Python, Pillow, ONNX Runtime and model memory. The parent process, monitor process, other processes and filesystem cache are excluded. Units are MiB (1024² bytes).
+RSS includes only the OCR worker process, including its Python, Pillow, ONNX Runtime and model memory. The parent process, monitor process and other processes are excluded. RSS may include file-backed resident pages; it is not total system memory. Units are MiB (1024² bytes).
 
 ## 10. Output and archival format
 
@@ -90,6 +90,7 @@ From the repository root on the dedicated physical host:
 
     python3.11 tools/bootstrap_benchmark_envs.py
     python3.11 tools/benchmark_preflight.py
+    sudo -E python3.11 tools/run_benchmark.py --environment-only
     sudo -E python3.11 tools/run_benchmark.py
     python3.11 tools/evaluate_benchmark.py results/p4-benchmark/<run-directory>
 
@@ -98,3 +99,7 @@ The preflight is read-only. The formal runner requires sudo for governor changes
 ## 12. Interpretation and limitations
 
 This is a benchmark on one specified physical machine, not a general hardware ranking. The public Test set is fixed and public, not a confidential blind set. ddddOCR's original defaults are retained except for the disclosed ONNX Runtime thread cap. Do not infer broad production performance from this single host or dataset. Failed runs and partial evidence must be retained; a corrected run is a new complete run, never a silent continuation.
+
+### Implementation validation note
+
+The environment-only command temporarily sets governors and verifies the idle and temperature window without reading Test images or performing inference. It restores governors and controller affinity on exit. The failed run from 2026-12-01 must be retained; do not silently resume it. Existing smoke-passed environments can be reused for implementation checks; package reinstallation is not required solely for the pipe protocol fix.

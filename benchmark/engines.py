@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import io
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,14 @@ class TinyCNNEngine:
             "runtime_dependencies": ["Python standard library", "Pillow"],
         }
 
+    def predict_bytes(self, data: bytes) -> str:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as image:
+            return self.model.predict_image(image).text
+
     def predict(self, image_path: Path) -> str:
-        return self.model.predict_path(image_path).text
+        return self.predict_bytes(image_path.read_bytes())
 
 
 def make_single_thread_session_factory(ort, session_records: list[dict[str, Any]]):
@@ -74,8 +81,11 @@ class DdddOCREngine:
             "native_defaults_preserved_except": ["ONNX Runtime intra_op_num_threads=1", "ONNX Runtime inter_op_num_threads=1"],
         }
 
+    def predict_bytes(self, data: bytes) -> str:
+        return self.ocr.classification(data)
+
     def predict(self, image_path: Path) -> str:
-        return self.ocr.classification(image_path.read_bytes())
+        return self.predict_bytes(image_path.read_bytes())
 
 
 def load_engine(name: str, model_dir: Path):

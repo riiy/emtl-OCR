@@ -29,7 +29,7 @@ def _rss_kib(pid: int) -> int | None:
 def _cpu_stat(cpu: int) -> tuple[int, int] | None:
     try:
         line = next(x for x in Path("/proc/stat").read_text().splitlines() if x.startswith(f"cpu{cpu} "))
-        values = [int(x) for x in line.split()[1:]]
+        values = [int(x) for x in line.split()[1:9]]
         return sum(values), values[3] + (values[4] if len(values) > 4 else 0)
     except (OSError, ValueError, StopIteration):
         return None
@@ -76,6 +76,7 @@ def main() -> int:
     cpu_util = {cpu: [] for cpu in range(4)}
     throttle_start = _throttle()
     cpu_previous = {cpu: _cpu_stat(cpu) for cpu in range(4)}
+    cpu_initial = dict(cpu_previous)
     started = time.monotonic()
     while not _STOP:
         value = _rss_kib(args.pid)
@@ -99,6 +100,12 @@ def main() -> int:
             cpu_previous[cpu] = current
         time.sleep(args.interval)
     usage = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_final = {cpu: _cpu_stat(cpu) for cpu in range(4)}
+    cpu_means = {}
+    for cpu in range(4):
+        first, last = cpu_initial[cpu], cpu_final[cpu]
+        if first and last and last[0] > first[0]:
+            cpu_means[cpu] = 100.0 * ((last[0] - first[0]) - (last[1] - first[1])) / (last[0] - first[0])
     throttle_end = _throttle()
     throttle_delta = {key: throttle_end.get(key, 0) - value for key, value in throttle_start.items()}
     result = {
@@ -109,8 +116,8 @@ def main() -> int:
         "rss_peak_mib": max(rss) / 1024 if rss else None, "rss_final_mib": rss[-1] / 1024 if rss else None,
         "temperature_millicelsius": {"first": temperatures[0], "min": min(temperatures), "max": max(temperatures), "last": temperatures[-1]} if temperatures else None,
         "cpu0_frequency_khz": {"first": frequencies[0], "min": min(frequencies), "max": max(frequencies), "last": frequencies[-1]} if frequencies else None,
-        "cpu_utilization_percent": {str(cpu): {"mean": sum(values) / len(values), "max": max(values)}
-                                    for cpu, values in cpu_util.items() if values},
+        "cpu_utilization_percent": {str(cpu): {"mean": cpu_means[cpu], "max": max(values)}
+                                    for cpu, values in cpu_util.items() if values and cpu in cpu_means},
         "thermal_throttle_counter_delta": throttle_delta,
         "elapsed_seconds": time.monotonic() - started,
         "monitor_cpu_seconds": usage.ru_utime + usage.ru_stime,
