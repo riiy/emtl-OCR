@@ -220,9 +220,10 @@ def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path) 
     process_started_ns = time.perf_counter_ns()
     process = subprocess.Popen(
         [str(python), "-m", "benchmark.worker", "--engine", engine, "--model-dir", str(model_dir), "--cpu", "0"],
-        cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1,
+        cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=False,
     )
     process._benchmark_log = log
+    process._benchmark_reader = WorkerLineReader(process.stdout)
     try:
         return process, _wait_ready(process, 180), process_started_ns
     except Exception:
@@ -232,13 +233,40 @@ def _worker_start(engine: str, env_root: Path, model_dir: Path, log_path: Path) 
         raise
 
 
-def _read_worker_line(process: subprocess.Popen, timeout: float = 1800.0) -> str:
-    import select
-    ready, _, _ = select.select([process.stdout], [], [], timeout)
-    if not ready:
-        raise TimeoutError(f"Engine worker produced no protocol response for {timeout:.0f} seconds")
-    return process.stdout.readline()
+class WorkerLineReader:
+    """Read newline-delimited UTF-8 messages with one explicit byte buffer.
 
+    Never mix select() on the pipe with buffered stream.readline(): a prior
+    read can leave complete messages in Python while the OS pipe is empty.
+    """
+
+    def __init__(self, stream):
+        self.fd = stream.fileno()
+        self.pending = bytearray()
+
+    def read_line(self, timeout: float) -> str:
+        import select
+
+        deadline = time.monotonic() + timeout
+        while True:
+            newline = self.pending.find(b"\n")
+            if newline >= 0:
+                raw = bytes(self.pending[:newline + 1])
+                del self.pending[:newline + 1]
+                return raw.decode("utf-8")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+                raise TimeoutError(f"Engine worker produced no protocol response for {timeout:g} seconds")
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                if self.pending:
+                    raise RuntimeError("Engine worker closed stdout with an incomplete protocol message")
+                return ""
+            self.pending.extend(chunk)
+
+
+def _read_worker_line(process: subprocess.Popen, timeout: float = 1800.0) -> str:
+    return process._benchmark_reader.read_line(timeout)
 
 def _wait_ready(process: subprocess.Popen, timeout: float) -> dict:
     line = _read_worker_line(process, timeout)
@@ -254,14 +282,17 @@ def _wait_ready(process: subprocess.Popen, timeout: float) -> dict:
     return payload
 
 
-def _send_batch(process: subprocess.Popen, paths: list[Path], on_record=None) -> list[dict]:
+def _send_batch(process: subprocess.Popen, paths: list[Path], on_record=None, *, timeout: float = 1800.0) -> list[dict]:
     if process.poll() is not None:
         raise RuntimeError(f"Engine worker already exited (code={process.returncode})")
-    process.stdin.write(json.dumps({"cmd": "predict", "paths": [str(p) for p in paths]}) + "\n")
+    process.stdin.write((json.dumps({"cmd": "predict", "paths": [str(p) for p in paths]}) + "\n").encode("utf-8"))
     process.stdin.flush()
     records = []
-    for _ in paths:
-        line = _read_worker_line(process)
+    for index, path in enumerate(paths):
+        try:
+            line = _read_worker_line(process, timeout)
+        except TimeoutError as exc:
+            raise TimeoutError(f"Waiting for prediction {index + 1}/{len(paths)} ({path.stem}): {exc}") from exc
         if not line:
             raise RuntimeError(f"Engine process crashed mid-batch after {len(records)}/{len(paths)} images")
         payload = json.loads(line)
@@ -270,7 +301,10 @@ def _send_batch(process: subprocess.Popen, paths: list[Path], on_record=None) ->
         records.append(payload)
         if on_record:
             on_record(payload)
-    completion = _read_worker_line(process)
+    try:
+        completion = _read_worker_line(process, timeout)
+    except TimeoutError as exc:
+        raise TimeoutError(f"Waiting for batch_complete after {len(records)}/{len(paths)} predictions: {exc}") from exc
     if not completion:
         raise RuntimeError("Engine process crashed before batch completion marker")
     marker = json.loads(completion)
@@ -282,7 +316,7 @@ def _send_batch(process: subprocess.Popen, paths: list[Path], on_record=None) ->
 def _stop_worker(process: subprocess.Popen) -> None:
     try:
         if process.poll() is None:
-            process.stdin.write('{"cmd":"shutdown"}\n')
+            process.stdin.write(b'{"cmd":"shutdown"}\n')
             process.stdin.flush()
             process.wait(timeout=10)
     except Exception:
@@ -603,7 +637,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
     if restore_errors:
         raise RuntimeError("Benchmark ended but CPU governor restoration failed: " + "; ".join(restore_errors))
     if status != "COMPLETED":
-        raise RuntimeError(f"Benchmark failed; partial evidence preserved at {run_dir}")
+        cause = failures[-1]["error"] if failures else "unknown error"
+        raise RuntimeError(f"Benchmark failed: {cause}; partial evidence preserved at {run_dir}")
     return 0
 
 

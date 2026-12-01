@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +10,7 @@ from pathlib import Path
 from benchmark.plan import ENGINES, build_plan, write_plan
 from benchmark.statistics import exact_mcnemar_pvalue, holm_adjust, wilson_interval, bootstrap_latency
 from benchmark.engines import make_single_thread_session_factory
+from benchmark.runner import WorkerLineReader, _send_batch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -88,6 +92,59 @@ class BenchmarkAdapterTests(unittest.TestCase):
         self.assertIs(FakeOrt.InferenceSession, original)
         with self.assertRaisesRegex(RuntimeError, "own SessionOptions"):
             configured("model.onnx", sess_options=Options())
+
+
+
+@unittest.skipUnless(os.name == "posix", "Benchmark pipe protocol requires POSIX")
+class BenchmarkProtocolTests(unittest.TestCase):
+    def test_coalesced_prediction_and_completion(self):
+        # One write deliberately puts both messages into the pipe before the
+        # parent reads. The child stays alive, so EOF cannot mask the old bug.
+        child = (
+            "import os, sys, json\n"
+            "command = json.loads(sys.stdin.readline())\n"
+            "rows = [{'type':'prediction','image_id':'synthetic','prediction':'0123'} "
+            "for _ in command['paths']]\n"
+            "rows.append({'type':'batch_complete','count':len(rows)})\n"
+            "os.write(1, (chr(10).join(json.dumps(x) for x in rows)+chr(10)).encode())\n"
+            "sys.stdin.readline()\n"
+        )
+        with subprocess.Popen([sys.executable, "-c", child], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as process:
+            try:
+                process._benchmark_reader = WorkerLineReader(process.stdout)
+                observed = []
+                rows = _send_batch(process, [Path("synthetic.jpg")], observed.append, timeout=3)
+                self.assertEqual(rows, observed)
+                self.assertEqual(rows[0]["prediction"], "0123")
+                self.assertIsNone(process.poll())
+            finally:
+                process.stdin.close()
+                process.wait(timeout=5)
+
+    def test_many_messages_and_fragmented_utf8(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as stream:
+            reader = WorkerLineReader(stream)
+            try:
+                for chunk in (b"first\nsec", b"ond\n", "中文\n".encode("utf-8")):
+                    os.write(write_fd, chunk)
+                self.assertEqual(reader.read_line(1), "first\n")
+                self.assertEqual(reader.read_line(1), "second\n")
+                self.assertEqual(reader.read_line(1), "中文\n")
+                with self.assertRaises(TimeoutError):
+                    reader.read_line(0.02)
+                os.write(write_fd, b"partial")
+            finally:
+                os.close(write_fd)
+            with self.assertRaisesRegex(RuntimeError, "incomplete protocol"):
+                reader.read_line(1)
+
+    def test_clean_eof(self):
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        with os.fdopen(read_fd, "rb") as stream:
+            self.assertEqual(WorkerLineReader(stream).read_line(1), "")
 
 
 if __name__ == "__main__":
