@@ -14,7 +14,7 @@ from benchmark.runner import WorkerLineReader, _send_batch
 from benchmark.worker import normalize_prediction
 from benchmark.environment import summarize_window, assert_no_throttle, EnvironmentGuard
 from benchmark.cpu_control import snapshot_cpu, apply_cpu, check_cpu, restore_cpu
-from benchmark.final_preflight import checked_wheels, hashed_requirements, normalized_freeze, verify_ready_model
+from benchmark.final_preflight import checked_wheels, hashed_requirements, normalized_freeze, verify_ready_model, installed_versions
 from benchmark.evidence import check_frozen_run
 from benchmark.isolation import sudo_identity
 import csv
@@ -290,6 +290,16 @@ class CPUConfigurationTests(unittest.TestCase):
             self.assertEqual(snapshot_cpu(root), original)
 
 class FinalPreflightTests(unittest.TestCase):
+    def test_installed_versions_ignore_origin_serialization(self):
+        # Metadata has the same exact version regardless of a PEP 610
+        # direct_url.json created by pip when installing a local wheel.
+        with patch("benchmark.final_preflight.run", return_value='[["Pillow","13.0.0"],["pip","24.0"]]') as mocked:
+            self.assertEqual(installed_versions(Path("python")), {"pillow":"13.0.0", "pip":"24.0"})
+            self.assertIn("-I", mocked.call_args.args[0])
+        with patch("benchmark.final_preflight.run", return_value='[["Pillow","13.0.0"],["pillow","12.0.0"]]'):
+            with self.assertRaises(ValueError):
+                installed_versions(Path("python"))
+
     def test_exact_wheel_lock_rejects_changed_bytes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

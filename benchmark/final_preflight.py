@@ -61,8 +61,13 @@ def normalized_freeze(lines):
     return result
 
 
-def live_freeze(python):
-    return normalized_freeze(run([python, "-m", "pip", "--isolated", "freeze", "--all"], capture=True, unprivileged=True).splitlines())
+def installed_versions(python):
+    # Query distribution metadata rather than pip freeze's origin-dependent
+    # serialization (PEP 610 local wheel URLs are not version pins).
+    code = ("import importlib.metadata as m, json; "
+            "print(json.dumps([[d.metadata['Name'], d.version] for d in m.distributions()]))")
+    rows = json.loads(run([python, "-I", "-c", code], capture=True, unprivileged=True))
+    return normalized_freeze([f"{name}=={version}" for name, version in rows])
 
 
 def verify_python(python, lock):
@@ -75,9 +80,9 @@ def verify_python(python, lock):
 
 def verify_environment(python, lock):
     verify_python(python, lock)
-    if live_freeze(python) != normalized_freeze(lock["pip_freeze_all"]):
+    if installed_versions(python) != normalized_freeze(lock["pip_freeze_all"]):
         raise RuntimeError(f"Package freeze differs from Pilot: {python}")
-    run([python, "-m", "pip", "--isolated", "check"], unprivileged=True)
+    run([python, "-I", "-m", "pip", "--isolated", "check"], unprivileged=True)
 
 
 def checked_wheels(lock, directory):

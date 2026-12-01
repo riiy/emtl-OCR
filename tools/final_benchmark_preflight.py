@@ -66,6 +66,8 @@ def main():
     parser.add_argument("--reference-zip", type=Path)
     parser.add_argument("--source-env-root", type=Path, default=ROOT / "outputs/p4-benchmark/envs")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--reuse-wheelhouse", type=Path,
+                        help="Reuse complete, hash-verified engine wheel sets from an earlier attempt")
     parser.add_argument("--model-dir", type=Path, default=ROOT / "models/tiny-cnn")
     parser.add_argument("--probe-engine", choices=ENGINES, help=argparse.SUPPRESS)
     parser.add_argument("--probe-output", type=Path, help=argparse.SUPPRESS)
@@ -139,16 +141,25 @@ def main():
             wheels.mkdir(parents=True)
             req = out / f"{engine}-requirements.txt"
             req.write_text(hashed_requirements(lock), encoding="utf-8")
-            # Download phase may access the package index. Hash checks prohibit
-            # substitution by a different wheel/version.
-            run([original, "-m", "pip", "--isolated", "download", "--no-deps",
-                 "--only-binary=:all:", "--require-hashes", "-r", req, "--dest", wheels])
+            # Reuse only complete verified sets; never modify previous attempts.
+            source = args.reuse_wheelhouse.resolve() / engine if args.reuse_wheelhouse else None
+            reused = bool(source and source.is_dir() and
+                          {p.name for p in source.glob("*.whl")} == set(lock["wheel_sha256"]))
+            if reused:
+                for wheel in checked_wheels(lock, source):
+                    shutil.copyfile(wheel, wheels / wheel.name)
+                print(f"Reused verified wheels for {engine}", flush=True)
+            else:
+                run([original, "-I", "-m", "pip", "--isolated", "download", "--no-deps",
+                     "--only-binary=:all:", "--require-hashes", "-r", req, "--dest", wheels])
             verified_wheels = checked_wheels(lock, wheels)
             venv = env_root / engine
             run([sys.executable, "-m", "venv", venv])
             rebuilt = venv / "bin/python"
-            run([rebuilt, "-m", "pip", "--isolated", "install", "--no-index", "--no-deps",
-                 "--force-reinstall", *verified_wheels])
+            # Install named exact pins using only the verified local wheel set.
+            run([rebuilt, "-I", "-m", "pip", "--isolated", "install", "--no-index", "--no-deps",
+                 "--only-binary=:all:", "--require-hashes", "--find-links", wheels,
+                 "--force-reinstall", "-r", req])
             verify_environment(rebuilt, lock)
             shutil.copyfile(lock_path, lock_root / f"{engine}.json")
             original_probe = call_probe(original, engine, model_dir, images[:1], out / f"{engine}-original-probe.json")
@@ -165,6 +176,7 @@ def main():
                 "original_models": original_probe["models"], "rebuilt_models": rebuilt_probe["models"],
                 "installed_environment_logical_bytes": footprint(venv),
                 "wheel_bytes": sum(p.stat().st_size for p in verified_wheels),
+                "wheelhouse_reused": reused,
                 "idle_process_cpu_ns": rebuilt_probe["idle_process_cpu_ns"],
                 "pip_check": "PASS", "exact_freeze": "PASS", "offline_install": "PASS"}
             if engine == "tiny-cnn":
