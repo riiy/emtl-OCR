@@ -4,7 +4,7 @@
 
 emtl-OCR 记录并复现一项面向四位数字本地图像的 OCR 研究：从固定数据集、人工标注、PyTorch 训练，到纯 Python + Pillow 推理，以及与 ddddOCR 的离线对比。
 
-> **项目状态：P2 数据准备、人工标注、冻结及公开数据整理已完成（PR #4 已合并）；P3 训练重建已完成，并按原跨平台验收门槛以 `ACCEPTED WITH EXCEPTION` 结项；P4.1 纯 Python + Pillow 独立推理及 Validation 等价性验收已完成并合并（PR #8）；P4.2 三引擎 Benchmark 尚未开始，等待独立需求访谈与单独批准。** 本次公开数据集包含 1,300 张本地合成数字图像和人工标签，不涉及登录或身份验证用途。
+> **项目状态：P2 数据准备、人工标注、冻结及公开数据整理已完成（PR #4 已合并）；P3 训练重建已完成，并按原跨平台验收门槛以 `ACCEPTED WITH EXCEPTION` 结项；P4.1 纯 Python + Pillow 独立推理及 Validation 等价性验收已完成并合并（PR #8）；P4.2 三引擎 Benchmark 实施中；运行框架与物理机正式实验分开验收。** 本次公开数据集包含 1,300 张本地合成数字图像和人工标签，不涉及登录或身份验证用途。
 
 ## 研究目标
 
@@ -56,7 +56,7 @@ emtl-OCR 记录并复现一项面向四位数字本地图像的 OCR 研究：从
 | P2 | 固定划分、200 张人工标注、数据冻结及公开数据整理 | 已完成（PR #4 已合并） |
 | P3 | 最多三个 CNN 模型的训练重建 | 已完成（ACCEPTED WITH EXCEPTION；18 次训练，跨平台配对 4/9 达标） |
 | P4.1 | 纯 Python + Pillow 推理及 Validation 等价性验收 | 已完成并合并（PR #8） |
-| P4.2 | 三引擎公开固定 Test Benchmark | 未开始，需 P4.1 合并后单独批准 |
+| P4.2 | 三引擎公开固定 Test Benchmark | 实施中；物理机正式实验待执行 |
 | P5 | 开源交付、独立 Review 和发布审查 | 未开始 |
 
 P2 操作历史见 [数据集协议](docs/research/p2-dataset-protocol.md) 和 [人工标注操作指南](docs/research/p2-operator-guide.md)。
@@ -99,7 +99,20 @@ python tools/validate_inference.py \
   --output-dir outputs/p4-validation
 ```
 
-P4.1 已完成并合并 PR #8。Ubuntu 24.04 x86_64 固定 220 张 Validation 等价性验收结果：预处理 220/220 完全一致、8,800 个 Logits 满足容差、预测 220/220 一致，准确率保持 210/220（95.455%）。合并后 P4 专项 CI 与仓库通用 CI 均通过。当前尚未运行 Test Benchmark；P4.2 需完成独立需求访谈、形成最终方案并获得单独批准。详见 [P4.1 推理协议](docs/research/p4-inference-protocol.md) 和 [P4.1 验收记录](docs/research/p4-inference-acceptance.md)。
+P4.1 已完成并合并 PR #8。Ubuntu 24.04 x86_64 固定 220 张 Validation 等价性验收结果：预处理 220/220 完全一致、8,800 个 Logits 满足容差、预测 220/220 一致，准确率保持 210/220（95.455%）。合并后 P4 专项 CI 与仓库通用 CI 均通过。当前尚未运行 Test Benchmark；P4.2 已获得实施批准，正在实现独立的 Benchmark Harness，正式 Test 实验仍须在指定 Ubuntu 物理机上运行。详见 [P4.1 推理协议](docs/research/p4-inference-protocol.md) 和 [P4.1 验收记录](docs/research/p4-inference-acceptance.md)。
+
+## P4.2 三引擎 Benchmark（实施中）
+
+正式比较对象为 tiny-CNN、ddddOCR 1.4.11 和 ddddOCR 1.6.1，使用固定 200 张 Test 图片。预测程序不读取标签；独立评估程序在预测文件 SHA-256 冻结后才读取 labels.csv。
+
+- Ubuntu 24.04 x86_64 专用物理机；三个隔离虚拟环境共用 Ubuntu Python 3.11.*。
+- ddddOCR 保留原生模型、预处理和解码；Benchmark 适配层将 ONNX Runtime intra/inter-op 线程限制为 1。
+- 十个随机化冷启动区组；每个引擎单独计量 READY 前冷启动和 READY 后首次推理。
+- 每引擎一轮 200 张预热，随后五轮热推理；逐张记录耗时和预测。
+- Mean Latency 为主要性能指标；P50/P95 为次要指标；采用配对 Bootstrap、Wilson、精确 McNemar 和 Holm 校正。
+- 独立进程监测 RSS、温度、CPU 频率及 CPU 2 空闲状态；临时调整 Governor 后恢复原值。
+
+当前提交仅实现运行框架，不代表已经取得任何 Test 准确率或性能结果。正式实验结果、环境锁和 SHA-256 Manifest 将在专用物理机运行并检查后另行归档。详见 [P4.2 Benchmark 协议](docs/research/p4-benchmark-protocol.md)、[P4.2 验收记录](docs/research/p4-benchmark-acceptance.md) 和 [报告模板](docs/research/p4-benchmark-report-template.md)。
 
 ## 许可证与数据限制
 
